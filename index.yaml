@@ -3,6 +3,20 @@ entries:
   common-dependency:
   - apiVersion: v2
     appVersion: 1.0.0
+    created: "2026-12-10T15:15:31.393987005Z"
+    description: common-dependency
+    digest: 0fa021b944ded50ba7a5e22bd0ee6a897df7b6f04b417757cf9c73e72f01f5b2
+    home: https://github.com/TIBCOSoftware/platform-provisioner
+    maintainers:
+    - email: cloud@tibco.com
+      name: TIBCO Cloud Dev Team
+    name: common-dependency
+    type: application
+    urls:
+    - https://github.com/TIBCOSoftware/platform-provisioner/releases/download/common-dependency-1.0.21/common-dependency-1.0.21.tgz
+    version: 1.0.21
+  - apiVersion: v2
+    appVersion: 1.0.0
     created: "2026-04-24T18:36:34.276274746Z"
     description: common-dependency
     digest: 0c4299c82c34e048e776a50ff1d787bc54d1d3bd33fe741c115c7db1fb663aa1
@@ -283,6 +297,20 @@ entries:
     - https://github.com/TIBCOSoftware/platform-provisioner/releases/download/generic-runner-1.0.5/generic-runner-1.0.5.tgz
     version: 1.0.5
   helm-install:
+  - apiVersion: v2
+    appVersion: 1.0.0
+    created: "2026-12-10T15:15:31.712880604Z"
+    description: helm-install
+    digest: 5334550b10bc0a986a45c924dfaff334611222958fb787974860b4375557a6f2
+    home: https://github.com/TIBCOSoftware/platform-provisioner
+    maintainers:
+    - email: cloud@tibco.com
+      name: TIBCO Cloud Dev Team
+    name: helm-install
+    type: application
+    urls:
+    - https://github.com/TIBCOSoftware/platform-provisioner/releases/download/helm-install-1.0.18/helm-install-1.0.18.tgz
+    version: 1.0.18
   - apiVersion: v2
     appVersion: 1.0.0
     created: "2026-04-24T18:36:34.582830166Z"
@@ -579,6 +607,20 @@ entries:
     - https://github.com/TIBCOSoftware/platform-provisioner/releases/download/platform-provisioner-ui-1.0.1/platform-provisioner-ui-1.0.1.tgz
     version: 1.0.1
   provisioner-config-local:
+  - apiVersion: v2
+    appVersion: 2.0.1
+    created: "2026-12-10T15:15:32.509394405Z"
+    description: Platform Provisioner local config
+    digest: ffe5b5912e18bc07ccafd7ba8f6cadd700471e3a3c3d898662df35d47720440f
+    home: https://github.com/TIBCOSoftware/platform-provisioner
+    maintainers:
+    - email: cloud@tibco.com
+      name: TIBCO Cloud Dev Team
+    name: provisioner-config-local
+    type: application
+    urls:
+    - https://github.com/TIBCOSoftware/platform-provisioner/releases/download/provisioner-config-local-1.22.19/provisioner-config-local-1.22.19.tgz
+    version: 1.22.19
   - apiVersion: v2
     appVersion: 2.0.1
     created: "2026-09-24T15:55:43.495051127Z"
@@ -1657,4 +1699,4 @@ entries:
     urls:
     - https://github.com/TIBCOSoftware/platform-provisioner/releases/download/provisioner-config-local-1.0.25/provisioner-config-local-1.0.25.tgz
     version: 1.0.25
-generated: "2026-09-24T15:55:43.495571861Z"
+generated: "2026-12-10T15:15:32.509771269Z"
