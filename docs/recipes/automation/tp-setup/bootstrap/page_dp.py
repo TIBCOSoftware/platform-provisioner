@@ -68,6 +68,12 @@ if __name__ == "__main__":
             f"{', '.join(finding['setting'] for finding in capability_findings)}"
         )
 
+    # Fail fast before the browser is launched (PCP-26940): route resources are sent by the CLI registration only.
+    route_resources_finding = ENV.check_dp_route_resources_need_cli()
+    if route_resources_finding:
+        ColorLogger.critical(route_resources_finding)
+        Util.exit_error(route_resources_finding)
+
     page = Util.browser_launch()
     try:
         po_auth = PageObjectAuth(page)

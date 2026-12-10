@@ -16,70 +16,651 @@
 
 pipelineName: "Register Production Data Plane with Control Plane"
 description: |
-  This pipeline is a helper to register data plane with the control plane.
-  This is production use case that all docker image will be pulled from `JFrog`.
+  Register a Data Plane on THIS cluster (the cluster the provisioner runs in) with a Control Plane, and wait until the
+  Data Plane is green. The Control Plane must have a publicly trusted TLS certificate (SaaS); self-signed Control Planes and private
+  chart or image registries are not supported by this recipe.
+
+  Run this recipe on the `generic-runner-tester` pipeline: its image carries `tibcop`, the TIBCO Platform CLI.
+  The pipeline asks the Control Plane for the registration scripts (`tibcop tplatform:register-k8s-dataplane` or
+  `tibcop tplatform:register-control-tower-dataplane`, `--onlyPrintScripts`), applies them, and then polls the Control Plane
+  until the Data Plane status is `green`.
+
+  You need:
+  * the Control Plane URL
+  * a CLI token: Control Plane UI, Settings, OAuth Token. It is a credential: the pipeline never prints it, but the
+    PipelineRun and the pipeline's input log do carry it, so use a short-lived token
+  * for a Control Tower Data Plane: a ReadWriteMany (NFS) StorageClass on this cluster. The pipeline does NOT install one
+
+  The pipeline only ever creates its own resources: the Data Plane namespace `<name>ns`, the releases the Control Plane hands out, and
+  (only when asked) the Traefik ingress controller, a default TLS Secret and a CoreDNS rewrite. It never deletes anything.
+  It refuses to run when the namespace `<name>ns` already exists. A Data Plane that already exists on the Control Plane is not registered again.
 options:
-  - name: "1. Namespace creation"
-    type: string
-    guiType: textarea
-    lang: SH
-    reference: "tasks[0].script.content"
-    required: true
-    description: "Script to create namespace"
-  - name: "2. Service Account creation"
-    type: string
-    guiType: textarea
-    lang: SH
-    reference: "tasks[1].script.content"
-    required: true
-    description: "Script to create service account"
-  - name: "3. Cluster Registration"
-    type: string
-    guiType: textarea
-    lang: SH
-    reference: "tasks[2].script.content"
-    required: true
-    description: "Script to register the cluster and deploy dp core infrastructure"
-  - name: "GUI_PIPELINE_LOG_DEBUG"
-    type: boolean
-    guiType: checkbox
-    reference: "meta.guiEnv.GUI_PIPELINE_LOG_DEBUG"
+- name: "Data Plane type"
+  type: string
+  guiType: radio
+  labels:
+    - "Kubernetes Data Plane"
+    - "Control Tower Data Plane"
+  values:
+    - "k8s"
+    - "ctdp"
+  reference: "meta.guiEnv.GUI_DP_TYPE"
+  required: true
+  description: "Kubernetes Data Plane (capabilities) or Control Tower Data Plane (BW5 / business monitoring). A Control Tower Data Plane needs ReadWriteMany storage and the Traefik ingress controller."
+- name: "Control Plane URL"
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_DP_CP_URL"
+  required: true
+  description: "The Control Plane URL, for example `https://admin.cp1.example.com`. No path."
+- name: "CLI token"
+  type: password
+  guiType: input
+  reference: "meta.guiEnv.GUI_DP_CLI_TOKEN"
+  required: true
+  description: "The Control Plane CLI token (Control Plane UI, Settings, OAuth Token). It expires; the pipeline does not print it."
+- name: "Data Plane name"
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_DP_NAME"
+  required: true
+  description: "Lowercase letters, digits and `-`, 1 to 30 characters, starting and ending with a letter or digit. The namespace is `<name>ns` and the service account `<name>sa`."
+- name: "Enable capability ingress"
+  type: boolean
+  guiType: checkbox
+  reference: "meta.guiEnv.GUI_DP_CAP_INGRESS"
+  description: "Prepare the cluster for capabilities that are served under `*.tp.localhost`. The ingress controller is Traefik: the existing `traefik` IngressClass is used; if the cluster has no IngressClass at all, the latest Traefik chart is installed into `ingress-system` with a self-signed `*.tp.localhost` default certificate. A CoreDNS rewrite of `*.tp.localhost` to the Traefik Service is added so pods can reach it. A Control Tower Data Plane always needs the Traefik IngressClass. The Data Plane core itself does not need any of this."
+- name: "NFS StorageClass (Control Tower Data Plane only)"
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_DP_STORAGE_CLASS"
+  description: "Required for a Control Tower Data Plane: an existing ReadWriteMany (NFS-backed) StorageClass. Default `nfs`. The pipeline fails when it is missing or is not RWX-capable; it does not install one."
 recipe: |
   apiVersion: v1
   kind: generic-runner
   meta:
     guiEnv:
       note: "register-dp-prod"
-      GUI_DP_DATAPLANE_ID: ""
-      GUI_DP_NAMESPACE: ""
-      GUI_DP_ECR_TOKEN: ""
+      GUI_DP_TYPE: "k8s"
+      GUI_DP_CP_URL: ""
+      GUI_DP_CLI_TOKEN: ""
+      GUI_DP_NAME: ""
+      GUI_DP_CAP_INGRESS: false
+      GUI_DP_STORAGE_CLASS: "nfs"
       GUI_PIPELINE_LOG_DEBUG: false
     globalEnvVariable:
       REPLACE_RECIPE: true
       PIPELINE_LOG_DEBUG: ${GUI_PIPELINE_LOG_DEBUG}
       PIPELINE_CHECK_DOCKER_STATUS: false
-      # DP settings
-      DP_DATAPLANE_ID: ${GUI_DP_DATAPLANE_ID}
-      DP_NAMESPACE: ${GUI_DP_NAMESPACE}
-      DP_ECR_TOKEN: ${GUI_DP_ECR_TOKEN}
   tasks:
     - condition: true
+      name: register-dp
       script:
         ignoreErrors: false
         fileName: script.sh
         content: |
-          # install namespace
+          #!/bin/bash
+          # Register a Data Plane on this cluster with a Control Plane (tibcop) and wait until it is green.
+          # Inputs are read with printenv, never written as ${GUI_...} text: the pipeline substitutes such text into this script
+          # before it runs, and that would paste the CLI token into script.sh. No set -x, and the generated scripts are never printed.
+          set -euo pipefail
+          umask 077
 
-    - condition: true
-      script:
-        ignoreErrors: false
-        fileName: script.sh
-        content: |
-          # install dp-configure-namespace
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf "$TMP_DIR"' EXIT
 
-    - condition: true
-      script:
-        ignoreErrors: false
-        fileName: script.sh
-        content: |
-          # install dp-core-infrastructure
+          log() { echo "[register-dp] $*"; }
+          warn() { echo "[register-dp] WARN: $*"; }
+          die() { echo "[register-dp] ERROR: $*" >&2; exit 1; }
+          env_val() { printenv "$1" 2>/dev/null || true; }
+          # scrub: last line of defence on anything echoed from a child process
+          scrub() { sed -E 's/(([Pp]assword|[Aa]ccess[-_]?[Kk]ey|[Tt]oken|[Ss]ecret)[=: ]+)[^ ]+/\1***/g'; }
+
+          # ---- constants (the same convention as the headless installer) ----
+          tp_domain="tp.localhost"
+          ingress_ns="ingress-system"
+          default_cert_secret="default-certificate"
+          coredns_key="tp-localhost.override"
+          traefik_repo="https://traefik.github.io/charts"
+          wait_timeout=900
+          wait_interval=10
+
+          # ---- inputs ----
+          dp_type=$(env_val GUI_DP_TYPE); dp_type=${dp_type:-k8s}
+          cp_url=$(env_val GUI_DP_CP_URL); cp_url=${cp_url%/}
+          cli_token=$(env_val GUI_DP_CLI_TOKEN)
+          dp_name=$(env_val GUI_DP_NAME)
+          cap_ingress=$(env_val GUI_DP_CAP_INGRESS); cap_ingress=${cap_ingress:-false}
+          storage_class=$(env_val GUI_DP_STORAGE_CLASS); storage_class=${storage_class:-nfs}
+
+          # ---- validation: nothing below is ever passed through a shell as text ----
+          case "$dp_type" in k8s|ctdp) ;; *) die "Data Plane type must be k8s or ctdp" ;; esac
+          [[ $cp_url =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] || die "Control Plane URL must look like https://host[:port] (no path, no spaces)"
+          [[ -n $cli_token ]] || die "CLI token is required"
+          [[ $cli_token =~ ^[A-Za-z0-9._~+/=-]+$ ]] || die "CLI token has unexpected characters (expected a JWT-style token)"
+          [[ $dp_name =~ ^[a-z0-9]([-a-z0-9]{0,28}[a-z0-9])?$ ]] || die "Data Plane name must be lowercase letters, digits and '-', 1-30 characters, starting and ending with a letter or digit"
+          case "$cap_ingress" in true|false) ;; *) die "Enable capability ingress must be true or false" ;; esac
+          if [[ $dp_type == ctdp ]]; then
+            [[ -n $storage_class ]] || die "A Control Tower Data Plane needs an NFS StorageClass name"
+            [[ $storage_class =~ ^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$ ]] || die "StorageClass name '$storage_class' is not a valid Kubernetes name"
+          fi
+          dp_ns="${dp_name}ns"
+          dp_sa="${dp_name}sa"
+
+          for t in tibcop kubectl helm jq openssl awk sed; do
+            command -v "$t" >/dev/null 2>&1 || die "'$t' is not available in this image; run this recipe on the generic-runner-tester pipeline"
+          done
+
+          # ---- cluster-side and tool-side isolation ----
+          # helm repo credentials that the Control Plane's scripts add stay in this pod's temp dir, not in a shared helm config
+          mkdir -p "$TMP_DIR/helm"
+          export HELM_REPOSITORY_CONFIG="$TMP_DIR/helm/repositories.yaml"
+          export HELM_REPOSITORY_CACHE="$TMP_DIR/helm/cache"
+          export HELM_CONFIG_HOME="$TMP_DIR/helm/config"
+          # tibcop reads the Control Plane and the token from its environment, never from argv
+          export TIBCOP_CLI_CPURL="$cp_url"
+          export TIBCOP_CLI_OAUTH_TOKEN="$cli_token"
+
+          kubectl get --raw /readyz >/dev/null 2>&1 || kubectl version >/dev/null 2>&1 || die "cannot reach the cluster this pipeline runs in"
+          log "target: the cluster this pipeline runs in; Data Plane '$dp_name' ($dp_type), namespace '$dp_ns', Control Plane $cp_url"
+
+          # ---- Control Plane access and existing Data Plane ----
+          # dp_list: JSON of all Data Planes; fails clearly when the URL or token is wrong
+          dp_list() {
+            local out rc=0
+            out=$(timeout 120 tibcop tplatform:list-dataplanes --json 2>"$TMP_DIR/list.err") || rc=$?
+            # tibcop exits 0 with an EMPTY stdout when the CP rejects the request (bad token, URL, CA), so require real JSON
+            if ((rc != 0)) || [[ -z $out ]] || ! jq -e 'type=="array" or type=="object"' >/dev/null 2>&1 <<<"$out"; then
+              {
+                echo "[register-dp] ERROR: cannot list Data Planes on $cp_url (exit $rc). Check the URL, that the token is valid and not expired,"
+                echo "[register-dp]        and that the Control Plane has a publicly trusted TLS certificate (self-signed Control Planes are not supported)."
+                head -c 400 "$TMP_DIR/list.err" | scrub
+                printf '%s' "$out" | head -c 400 | scrub
+              } >&2
+              return 1
+            fi
+            printf '%s' "$out"
+          }
+          # dp_field NAME FIELD: tolerant of an array or a wrapped list; exact name match
+          dp_field() {
+            jq -r --arg n "$1" --arg f "$2" '
+              (if type=="array" then . else (.dataPlanes // .response // .data // []) end)
+              | map(select(.name==$n)) | (.[0][$f] // empty)'
+          }
+
+          dps=$(dp_list) || exit 1
+          log "Control Plane accepted the token"
+          existing_status=$(dp_field "$dp_name" status <<<"$dps")
+          existing_id=$(dp_field "$dp_name" id <<<"$dps")
+
+          wait_green() {
+            local start now elapsed st="" last="" json
+            start=$(date +%s)
+            log "waiting up to ${wait_timeout}s for Data Plane '$dp_name' to become green"
+            while :; do
+              if json=$(dp_list 2>/dev/null); then
+                st=$(dp_field "$dp_name" status <<<"$json")
+                if [[ $st != "$last" ]]; then
+                  now=$(date +%s); elapsed=$((now - start))
+                  log "[${elapsed}s] Data Plane status: ${st:-not listed yet}"
+                  last=$st
+                fi
+                if [[ $st == green ]]; then
+                  log "Data Plane '$dp_name' is green"
+                  return 0
+                fi
+              fi
+              now=$(date +%s); elapsed=$((now - start))
+              if ((elapsed >= wait_timeout)); then
+                echo "[register-dp] ERROR: Data Plane '$dp_name' not green after ${elapsed}s (last status: ${last:-none}). Pods in $dp_ns:" >&2
+                kubectl get pods -n "$dp_ns" 2>&1 | head -25 >&2 || true
+                return 1
+              fi
+              sleep "$wait_interval"
+            done
+          }
+
+          if [[ -n $existing_id ]]; then
+            warn "Data Plane '$dp_name' already exists on the Control Plane (id $existing_id, status ${existing_status:-unknown}); not registering it again and not touching the cluster"
+            wait_green
+            exit 0
+          fi
+
+          # ---- cluster preconditions ----
+          if kubectl get namespace "$dp_ns" -o name >/dev/null 2>&1; then
+            die "namespace '$dp_ns' already exists on this cluster; this pipeline only uses a namespace it creates. Choose another Data Plane name"
+          fi
+
+          # Control Tower Data Plane: RWX storage must exist (never installed here)
+          if [[ $dp_type == ctdp ]]; then
+            sc_prov=$(kubectl get storageclass -o json | jq -r --arg n "$storage_class" '.items[]? | select(.metadata.name==$n) | .provisioner')
+            [[ -n $sc_prov ]] || die "StorageClass '$storage_class' does not exist. A Control Tower Data Plane needs a ReadWriteMany (NFS) StorageClass: create one (for example nfs-server-provisioner) or name an existing one. This pipeline does not install storage"
+            [[ $sc_prov =~ (nfs|cephfs|efs\.csi|file\.csi\.azure|filestore|smb) ]] || die "StorageClass '$storage_class' (provisioner $sc_prov) is not a known ReadWriteMany/NFS provisioner; a Control Tower Data Plane needs RWX storage"
+            log "Control Tower storage: StorageClass '$storage_class' (provisioner $sc_prov) is RWX-capable"
+          fi
+
+          # ---- ingress (Traefik only): needed by a Control Tower Data Plane and by capability ingress ----
+          ingress_class=""
+          find_class() {
+            kubectl get ingressclass -o json 2>/dev/null | jq -r '[.items[]? | select(.spec.controller=="traefik.io/ingress-controller")] | (.[0].metadata.name // empty)'
+          }
+          # install_ingress: only called when the cluster has no IngressClass at all. The LATEST Traefik chart is used (no pin).
+          install_ingress() {
+            local ver
+            local -a cert_args=()
+            helm repo add traefik "$traefik_repo" --force-update >/dev/null
+            helm repo update traefik >/dev/null
+            ver=$(helm search repo traefik/traefik -o json | jq -r '.[0].version // empty')
+            [[ -n $ver ]] || die "could not resolve the latest traefik chart version from $traefik_repo"
+            log "no IngressClass on this cluster: installing the Traefik ingress controller (latest chart traefik/traefik $ver, NodePort) into namespace $ingress_ns"
+            if ! kubectl get namespace "$ingress_ns" -o name >/dev/null 2>&1; then
+              kubectl create namespace "$ingress_ns" >/dev/null
+              # the platform's network policies expect these on the ingress namespace (the Data Plane tunnel must reach the controller)
+              kubectl label namespace "$ingress_ns" --overwrite \
+                networking.platform.tibco.com/non-dp-ns=enable networking.platform.tibco.com/non-cp-ns=enable >/dev/null
+            fi
+            if [[ $cap_ingress == true ]]; then
+              if kubectl get secret "$default_cert_secret" -n "$ingress_ns" >/dev/null 2>&1; then
+                log "secret $ingress_ns/$default_cert_secret already exists; leaving it"
+              else
+                openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout "$TMP_DIR/tls.key" -out "$TMP_DIR/tls.crt" \
+                  -subj "/CN=*.$tp_domain" -addext "subjectAltName=DNS:*.$tp_domain,DNS:$tp_domain" >/dev/null 2>&1 \
+                  || die "openssl could not generate the self-signed certificate"
+                kubectl create secret tls "$default_cert_secret" -n "$ingress_ns" --cert="$TMP_DIR/tls.crt" --key="$TMP_DIR/tls.key" >/dev/null
+                log "created a self-signed wildcard certificate for *.$tp_domain (365 days) as $ingress_ns/$default_cert_secret"
+              fi
+              cert_args=(--set "tlsStore.default.defaultCertificate.secretName=$default_cert_secret")
+            fi
+            helm upgrade --install traefik traefik/traefik --version "$ver" -n "$ingress_ns" \
+              --set service.spec.type=NodePort "${cert_args[@]}" --wait --timeout 5m >/dev/null
+            log "Traefik chart $ver installed"
+          }
+
+          if [[ $dp_type == ctdp || $cap_ingress == true ]]; then
+            ingress_class=$(find_class)
+            if [[ -z $ingress_class ]]; then
+              all_classes=$(kubectl get ingressclass -o json 2>/dev/null | jq -r '[.items[]?.metadata.name] | join(",")')
+              if [[ -n $all_classes ]]; then
+                die "no Traefik IngressClass on this cluster, but other IngressClasses exist ($all_classes). This pipeline supports Traefik only and does not install a second controller"
+              fi
+              install_ingress
+              ingress_class=$(find_class)
+              [[ -n $ingress_class ]] || die "Traefik installed but no Traefik IngressClass appeared"
+            else
+              log "using the existing Traefik IngressClass '$ingress_class' (the controller is not modified)"
+              if [[ $cap_ingress == true ]]; then
+                warn "an existing ingress controller is not modified: for HTTPS on *.$tp_domain make sure its default certificate covers it"
+              fi
+            fi
+          fi
+
+          # CoreDNS: *.tp.localhost -> the ingress controller Service. Skipped when a tp.localhost rewrite already exists.
+          coredns_rewrite() {
+            local target cm_json corefile rule custom
+            target=$(kubectl get svc -A -o json | jq -r '[.items[] | select(.metadata.name=="traefik")] | sort_by(.metadata.namespace != "ingress-system") | (.[0] // empty) | "\(.metadata.name).\(.metadata.namespace).svc.cluster.local"')
+            [[ -n $target ]] || { warn "no Service 'traefik' found: CoreDNS rewrite skipped"; return 0; }
+            # ONE snapshot of the coredns ConfigMap: every decision and the edit below are made on this copy
+            cm_json=$(kubectl -n kube-system get configmap coredns -o json) || die "cannot read the CoreDNS ConfigMap"
+            corefile=$(jq -r '.data.Corefile // empty' <<<"$cm_json")
+            [[ -n $corefile ]] || die "the CoreDNS ConfigMap has no Corefile"
+            custom=$(kubectl -n kube-system get configmap coredns-custom -o json 2>/dev/null | jq -r '.data // {} | to_entries[] | .value' || true)
+            if grep -qF 'tp\.localhost' <<<"$corefile"$'\n'"$custom"; then
+              log "CoreDNS already has a rewrite for *.$tp_domain; leaving it as it is"
+              return 0
+            fi
+            rule="rewrite name regex (.*)\\.${tp_domain//./\\.} $target answer auto"
+            if grep -q 'import /etc/coredns/custom' <<<"$corefile"; then
+              # touch ONLY our own key: other keys of an existing coredns-custom (for example dataplanes.override) must survive
+              if kubectl -n kube-system get configmap coredns-custom -o name >/dev/null 2>&1; then
+                log "CoreDNS imports /etc/coredns/custom: adding key $coredns_key to the existing ConfigMap coredns-custom (other keys are kept)"
+                kubectl -n kube-system patch configmap coredns-custom --type merge \
+                  -p "$(jq -cn --arg r "$rule" --arg k "$coredns_key" '{data:{($k):$r}}')" >/dev/null
+              else
+                log "CoreDNS imports /etc/coredns/custom: creating ConfigMap coredns-custom with key $coredns_key"
+                jq -n --arg r "$rule" --arg k "$coredns_key" '{apiVersion:"v1",kind:"ConfigMap",metadata:{name:"coredns-custom",namespace:"kube-system"},data:{($k):$r}}' \
+                  | kubectl create -f - >/dev/null
+              fi
+            else
+              if grep -qE '^[[:space:]]*ready\b.*[{]' <<<"$corefile"; then
+                die "the CoreDNS Corefile declares 'ready' as a block ('ready {'): this pipeline will not edit it. CoreDNS was not changed or restarted. Add this rule yourself: $rule"
+              fi
+              log "CoreDNS has no custom override import: adding the rewrite after the 'ready' plugin line in the managed Corefile"
+              jq --arg rule "$rule" '
+                .data.Corefile |= (split("\n") | map(if test("^\\s*ready\\b") then . + "\n    " + $rule else . end) | join("\n"))' \
+                <<<"$cm_json" > "$TMP_DIR/coredns.json"
+              # nothing inserted (no 'ready' line): fail BEFORE touching or restarting CoreDNS
+              jq -e --arg rule "$rule" '.data.Corefile | contains($rule)' "$TMP_DIR/coredns.json" >/dev/null 2>&1 \
+                || die "the CoreDNS Corefile has no 'ready' plugin line to anchor the rewrite on; CoreDNS was not changed or restarted. Add this rule yourself: $rule"
+              # replace (not apply): the snapshot carries its resourceVersion, so a concurrent change makes this fail instead of being overwritten
+              kubectl replace -f "$TMP_DIR/coredns.json" >/dev/null
+            fi
+            kubectl -n kube-system rollout restart deployment coredns >/dev/null
+            kubectl -n kube-system rollout status deployment coredns --timeout=180s >/dev/null
+            log "CoreDNS: *.$tp_domain now resolves to $target inside the cluster"
+          }
+          if [[ $cap_ingress == true ]]; then
+            coredns_rewrite
+          fi
+
+          # ---- ask the Control Plane for the registration scripts ----
+          reg_script="$TMP_DIR/register.sh"
+          if [[ $dp_type == ctdp ]]; then
+            args=(tplatform:register-control-tower-dataplane --onlyPrintScripts
+              --name="$dp_name" --namespace="$dp_ns" --service-account-name="$dp_sa"
+              --storage-resource-name=ctdp-nfs --storage-class-name="$storage_class" --storage-resource-description="storage for bmdp"
+              --ingress-resource-name=ctdp-ingress --ingress-controller-name=traefik --ingress-class-name="$ingress_class"
+              --ingress-resource-description="ingress for bmdp" --fqdn="ctdp.$tp_domain"
+              --cluster-scoped-permissions)
+          else
+            args=(tplatform:register-k8s-dataplane --onlyPrintScripts
+              --name="$dp_name" --namespace="$dp_ns" --service-account-name="$dp_sa")
+          fi
+          log "requesting the registration scripts from the Control Plane (not printed: they carry credentials)"
+          if ! timeout 180 tibcop "${args[@]}" > "$reg_script" 2> "$TMP_DIR/reg.err"; then
+            head -c 600 "$TMP_DIR/reg.err" | scrub >&2
+            die "tibcop could not produce the registration scripts"
+          fi
+          [[ -s $reg_script ]] || die "tibcop returned an empty registration script"
+          # ---- parse the Control Plane's scripts: nothing is ever handed to a shell ----
+          # The scripts come from the Control Plane and run with cluster-admin rights here, so they are PARSED against an exact allowlist and
+          # every approved command is run from its own argv array (no `bash script`, no eval). The shapes the Control Plane emits today:
+          #   helm repo add ALIAS https-URL [--username U] [--password P] [&& helm repo update ALIAS]
+          #   echo -e 'kubectl apply -f - <<EOF ... a Namespace manifest ... EOF' | bash      (checked, then replaced by kubectl create namespace + label)
+          #   helm upgrade --install [-n NS] RELEASE ALIAS/CHART [-n NS] --version V --set k=v ... [--wait --atomic --timeout T ...]
+          #   kubectl create namespace NS | kubectl label namespace NS k=v [--overwrite]
+          # Anything else, any shell metacharacter, any quote other than an empty '' value, any namespace other than the Data Plane's,
+          # any --kubeconfig/--kube-context (not in the allowlist) is refused BEFORE the first command runs.
+          plan_dir="$TMP_DIR/plan"
+          mkdir -p "$plan_dir"
+          plan_n=0
+          plan_stdin=""
+          added_aliases=()
+          safe_value_re='^[A-Za-z0-9._:/=@,+~%-]*$'
+          label_re='^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$'
+          # TRUSTED allowlists, independent of anything the script declares: the Control Plane's Data Plane charts come from this one
+          # repo (seen in the real tibcop output), and only these charts are installed, each under its own name as the release name.
+          allowed_repo_urls=("https://tibcosoftware.github.io/tp-helm-charts")
+          allowed_chart_re='^(dp-configure-namespace|dp-core-infrastructure)$'
+          # the only label the Control Plane sets on the Data Plane namespace
+          permitted_label_keys=("platform.tibco.com/dataplane-id")
+          manifest_line_re='^([ ]*)([A-Za-z0-9./_-]+):([ ]([A-Za-z0-9._/-]+))?$'
+          bad_char_re="[^A-Za-z0-9 ._:/=@,+~%&'-]"
+          refused_hint="The Data Plane IS already registered on the Control Plane (tibcop does that when it prints the scripts) but nothing was run on this cluster: remove it in the Control Plane UI"
+
+          plan_reject() { die "registration script refused at line $1: $2. Nothing was run. $refused_hint"; }
+
+          # plan_add DESC ARGV... ; a pending $plan_stdin goes to that command's stdin (never to argv)
+          plan_add() {
+            local desc=$1 id
+            shift
+            plan_n=$((plan_n + 1))
+            id=$(printf '%02d' "$plan_n")
+            printf '%s\0' "$@" > "$plan_dir/$id.argv"
+            printf '%s' "$desc" > "$plan_dir/$id.desc"
+            if [[ -n $plan_stdin ]]; then
+              printf '%s' "$plan_stdin" > "$plan_dir/$id.stdin"
+            fi
+            plan_stdin=""
+          }
+
+          has_alias() {
+            local a
+            for a in "${added_aliases[@]:-}"; do
+              [[ $a == "$1" ]] && return 0
+            done
+            return 1
+          }
+
+          # set_arg LN FLAG TOKEN: --set / --set-string KEY=VALUE ; '' (empty) is the only quoting accepted
+          set_arg() {
+            local ln=$1 flag=$2 t=$3 key val
+            [[ $t == *=* ]] || plan_reject "$ln" "$flag needs key=value"
+            key=${t%%=*}
+            val=${t#*=}
+            [[ $val == "''" ]] && val=""
+            [[ $key =~ ^[A-Za-z0-9._-]+$ ]] || plan_reject "$ln" "unexpected characters in a $flag key"
+            [[ $val =~ $safe_value_re ]] || plan_reject "$ln" "unexpected characters in the value of $flag $key"
+            set_out+=("$flag" "$key=$val")
+          }
+
+          parse_repo_add() {
+            local ln=$1 alias url user="" pw=""
+            shift
+            (($# >= 2)) || plan_reject "$ln" "helm repo add needs an alias and a URL"
+            alias=$1
+            url=$2
+            shift 2
+            [[ $alias =~ $label_re ]] || plan_reject "$ln" "bad repo alias"
+            url=${url%/}
+            local u ok=false
+            for u in "${allowed_repo_urls[@]}"; do
+              [[ $url == "$u" ]] && ok=true
+            done
+            [[ $ok == true ]] || plan_reject "$ln" "helm repo URL is not in the trusted list (${allowed_repo_urls[*]})"
+            local -a argv=(helm repo add "$alias" "$url")
+            while (($#)); do
+              case "$1" in
+                --username) (($# >= 2)) || plan_reject "$ln" "--username needs a value"; user=$2; shift 2 ;;
+                --password) (($# >= 2)) || plan_reject "$ln" "--password needs a value"; pw=$2; shift 2 ;;
+                --force-update|--pass-credentials) argv+=("$1"); shift ;;
+                *) plan_reject "$ln" "flag '${1%%=*}' is not allowed for helm repo add" ;;
+              esac
+            done
+            [[ $user =~ $safe_value_re && $pw =~ $safe_value_re ]] || plan_reject "$ln" "unexpected characters in the repo credentials"
+            [[ -z $user ]] || argv+=(--username "$user")
+            if [[ -n $pw ]]; then
+              argv+=(--password-stdin)
+              plan_stdin=$pw
+            fi
+            added_aliases+=("$alias")
+            plan_add "helm repo add $alias" "${argv[@]}"
+          }
+
+          parse_repo_update() {
+            local ln=$1
+            shift
+            (($# <= 1)) || plan_reject "$ln" "helm repo update takes at most one alias"
+            if (($# == 1)); then
+              has_alias "$1" || plan_reject "$ln" "helm repo update of an alias that was not added"
+              plan_add "helm repo update $1" helm repo update "$1"
+            else
+              plan_add "helm repo update" helm repo update
+            fi
+          }
+
+          parse_helm_upgrade() {
+            local ln=$1 ns="" rel="" chart="" t
+            local -a extra=() set_out=()
+            shift
+            while (($#)); do
+              t=$1
+              case "$t" in
+                --install) shift ;;
+                -n|--namespace) (($# >= 2)) || plan_reject "$ln" "$t needs a value"; ns=$2; shift 2 ;;
+                --version|--timeout)
+                  (($# >= 2)) || plan_reject "$ln" "$t needs a value"
+                  [[ $2 =~ ^[A-Za-z0-9._+~:-]+$ ]] || plan_reject "$ln" "bad value for $t"
+                  extra+=("$t" "$2"); shift 2 ;;
+                --set|--set-string) (($# >= 2)) || plan_reject "$ln" "$t needs a value"; set_arg "$ln" "$t" "$2"; shift 2 ;;
+                --create-namespace|--wait|--atomic|--reset-values|--reuse-values|--wait-for-jobs) extra+=("$t"); shift ;;
+                -*) plan_reject "$ln" "flag '${t%%=*}' is not allowed for helm upgrade" ;;
+                *)
+                  if [[ -z $rel ]]; then rel=$t
+                  elif [[ -z $chart ]]; then chart=$t
+                  else plan_reject "$ln" "unexpected extra argument for helm upgrade"
+                  fi
+                  shift ;;
+              esac
+            done
+            [[ -n $rel && -n $chart ]] || plan_reject "$ln" "helm upgrade needs a release and a chart"
+            [[ $rel =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]] || plan_reject "$ln" "bad release name"
+            [[ $chart =~ ^([A-Za-z0-9-]+)/[A-Za-z0-9._-]+$ ]] || plan_reject "$ln" "the chart must be ALIAS/NAME"
+            has_alias "${chart%%/*}" || plan_reject "$ln" "the chart repo alias was not added by an earlier helm repo add of a trusted repo"
+            [[ ${chart#*/} =~ $allowed_chart_re ]] || plan_reject "$ln" "chart '${chart#*/}' is not one of the Data Plane charts this pipeline installs"
+            [[ $rel == "${chart#*/}" ]] || plan_reject "$ln" "the release name must be the chart name"
+            [[ $ns == "$dp_ns" ]] || plan_reject "$ln" "helm upgrade must target the Data Plane namespace"
+            plan_add "helm upgrade --install $rel" helm upgrade --install "$rel" "$chart" -n "$dp_ns" "${extra[@]}" "${set_out[@]}"
+          }
+
+          # label_pair_ok KEY VALUE: a permitted key (never starting with '-') and a plain label value
+          label_pair_ok() {
+            local k=$1 v=$2 pk
+            [[ $v =~ $label_re ]] || return 1
+            for pk in "${permitted_label_keys[@]}"; do
+              [[ $k == "$pk" ]] && return 0
+            done
+            return 1
+          }
+
+          parse_kubectl() {
+            local ln=$1 verb=${2:-} sub=${3:-} ns=${4:-} t
+            local -a lab=()
+            shift
+            [[ $sub == namespace && $ns == "$dp_ns" ]] || plan_reject "$ln" "kubectl is only allowed on the Data Plane namespace"
+            case "$verb" in
+              create) (($# == 3)) || plan_reject "$ln" "kubectl create namespace takes only the name"
+                      plan_add "kubectl create namespace" kubectl create namespace "$dp_ns" ;;
+              label)  shift 3
+                      local over=""
+                      for t in "$@"; do
+                        if [[ $t == --overwrite ]]; then over=--overwrite
+                        elif [[ $t != -* && $t == *=* ]] && label_pair_ok "${t%%=*}" "${t#*=}"; then lab+=("$t")
+                        else plan_reject "$ln" "bad kubectl label argument (option-shaped, or not the permitted label)"; fi
+                      done
+                      ((${#lab[@]})) || plan_reject "$ln" "kubectl label needs a label"
+                      plan_add "kubectl label namespace" kubectl label namespace "$dp_ns" "${lab[@]}" ${over:+"$over"} ;;
+              *) plan_reject "$ln" "kubectl $verb is not allowed" ;;
+            esac
+          }
+
+          # parse_command LN TEXT: one logical command, tokens only from the safe set
+          parse_command() {
+            local ln=$1 text=$2 part
+            local -a parts=() tok=()
+            if [[ $text =~ $bad_char_re ]]; then
+              plan_reject "$ln" "shell metacharacter or unexpected character"
+            fi
+            # the only compound form allowed is ' && ' between two helm repo commands (the Control Plane's "repo add && repo update")
+            text=${text// && /$'\n'}
+            [[ $text != *\&* ]] || plan_reject "$ln" "stray '&'"
+            mapfile -t parts <<<"$text"
+            for part in "${parts[@]}"; do
+              read -ra tok <<<"$part"
+              ((${#tok[@]})) || plan_reject "$ln" "empty command"
+              if ((${#parts[@]} > 1)) && ! [[ ${tok[0]} == helm && ${tok[1]:-} == repo ]]; then
+                plan_reject "$ln" "only helm repo commands may be chained"
+              fi
+              case "${tok[0]} ${tok[1]:-}" in
+                "helm repo")
+                  case "${tok[2]:-}" in
+                    add) parse_repo_add "$ln" "${tok[@]:3}" ;;
+                    update) parse_repo_update "$ln" "${tok[@]:3}" ;;
+                    *) plan_reject "$ln" "helm repo ${tok[2]:-} is not allowed" ;;
+                  esac ;;
+                "helm upgrade") parse_helm_upgrade "$ln" "${tok[@]:2}" ;;
+                "kubectl create"|"kubectl label") parse_kubectl "$ln" "${tok[@]:1}" ;;
+                *) plan_reject "$ln" "command '${tok[0]}' is not allowed" ;;
+              esac
+            done
+          }
+
+          # parse_namespace_manifest LN BODYFILE: the Control Plane's manifest is only CHECKED, never applied. It must be exactly
+          #   apiVersion: v1 / kind: Namespace / metadata: { name: <dp ns>, labels: { <permitted label>: value } }
+          # with consistent indentation and no other key or document; a FRESH namespace is then created from the trusted name.
+          parse_namespace_manifest() {
+            local ln=$1 f=$2 l ind key val api=false kind=false meta=false name=false labs=false in_meta=false in_labels=false cind="" lind=""
+            local -a labels=()
+            while IFS= read -r l || [[ -n $l ]]; do
+              [[ $l =~ $manifest_line_re ]] || plan_reject "$ln" "unexpected line in the namespace manifest"
+              ind=${#BASH_REMATCH[1]}
+              key=${BASH_REMATCH[2]}
+              val=${BASH_REMATCH[4]}
+              if ((ind == 0)); then
+                in_meta=false
+                in_labels=false
+                case "$key" in
+                  apiVersion) [[ $api == false && $val == v1 ]] || plan_reject "$ln" "bad apiVersion in the namespace manifest"; api=true ;;
+                  kind) [[ $kind == false && $val == Namespace ]] || plan_reject "$ln" "the manifest must be a Namespace"; kind=true ;;
+                  metadata) [[ $meta == false && -z $val ]] || plan_reject "$ln" "bad metadata in the namespace manifest"; meta=true; in_meta=true ;;
+                  *) plan_reject "$ln" "unexpected top-level key '$key' in the namespace manifest" ;;
+                esac
+              else
+                [[ $in_meta == true ]] || plan_reject "$ln" "indented line outside metadata"
+                [[ -n $cind ]] || cind=$ind
+                if ((ind == cind)); then
+                  in_labels=false
+                  case "$key" in
+                    name) [[ $name == false && $val == "$dp_ns" ]] || plan_reject "$ln" "the Namespace must be named '$dp_ns'"; name=true ;;
+                    labels) [[ $labs == false && -z $val ]] || plan_reject "$ln" "bad labels in the namespace manifest"; labs=true; in_labels=true; lind="" ;;
+                    *) plan_reject "$ln" "unexpected metadata key '$key'" ;;
+                  esac
+                elif ((ind > cind)) && [[ $in_labels == true ]]; then
+                  [[ -n $lind ]] || lind=$ind
+                  ((ind == lind)) || plan_reject "$ln" "inconsistent label indentation"
+                  label_pair_ok "$key" "$val" || plan_reject "$ln" "label '$key' is not permitted on the namespace"
+                  labels+=("$key=$val")
+                else
+                  plan_reject "$ln" "unexpected nesting in the namespace manifest"
+                fi
+              fi
+            done < "$f"
+            [[ $api == true && $kind == true && $name == true ]] || plan_reject "$ln" "incomplete namespace manifest"
+            plan_add "kubectl create namespace" kubectl create namespace "$dp_ns"
+            if ((${#labels[@]})); then
+              plan_add "kubectl label namespace" kubectl label namespace "$dp_ns" "${labels[@]}"
+            fi
+          }
+
+          parse_script() {
+            local file=$1 ln=0 line in_echo=false body="$TMP_DIR/ns-manifest.yaml" start=0
+            while IFS= read -r line || [[ -n $line ]]; do
+              ln=$((ln + 1))
+              if [[ $in_echo == true ]]; then
+                if [[ $line == "EOF' | bash" ]]; then
+                  in_echo=false
+                  parse_namespace_manifest "$start" "$body"
+                else
+                  printf '%s\n' "$line" >> "$body"
+                fi
+                continue
+              fi
+              [[ -z $line || $line == \#* ]] && continue
+              if [[ $line == "echo -e 'kubectl apply -f - <<EOF" ]]; then
+                in_echo=true
+                start=$ln
+                : > "$body"
+                continue
+              fi
+              parse_command "$ln" "$line"
+            done < "$file"
+            [[ $in_echo == false ]] || plan_reject "$start" "unterminated manifest"
+            ((plan_n > 0)) || die "the registration script contained no commands. $refused_hint"
+          }
+
+          # run_plan: every step from its own argv, every exit status checked, stops at the first failure
+          run_plan() {
+            local f id desc
+            local -a argv=()
+            for f in "$plan_dir"/*.argv; do
+              id=$(basename "$f" .argv)
+              desc=$(cat "$plan_dir/$id.desc")
+              mapfile -d '' -t argv < "$f"
+              log "step $id: $desc"
+              if [[ -f $plan_dir/$id.stdin ]]; then
+                "${argv[@]}" < "$plan_dir/$id.stdin" 2>&1 | scrub \
+                  || die "step $id ($desc) failed; later steps were not run. The Data Plane may exist on the Control Plane and namespace '$dp_ns' may be partly set up. Nothing was deleted; fix the cause or remove them yourself (Control Plane UI, then helm uninstall in '$dp_ns' and delete the namespace)"
+              else
+                "${argv[@]}" 2>&1 | scrub \
+                  || die "step $id ($desc) failed; later steps were not run. The Data Plane may exist on the Control Plane and namespace '$dp_ns' may be partly set up. Nothing was deleted; fix the cause or remove them yourself (Control Plane UI, then helm uninstall in '$dp_ns' and delete the namespace)"
+              fi
+            done
+          }
+
+          parse_script "$reg_script"
+          log "registration script accepted: $plan_n steps, all on namespace '$dp_ns'"
+          log "applying the registration steps on this cluster (output is filtered)"
+          run_plan
+          log "registration steps completed"
+
+          wait_green
+          log "done: Data Plane '$dp_name' ($dp_type) is registered and green"

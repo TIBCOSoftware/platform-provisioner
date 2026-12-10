@@ -30,6 +30,10 @@ from typing import Dict
 
 from utils.streaming_runner import StreamingRunner
 from cli_object.facade import TibcopCLI
+from cli_object.app_publish import build_deploy_and_test
+from cli_object.gui_parity import provision_capability_with_runtime, register_k8s_dataplane_and_wait
+from cli_object.rest_provision import (delete_springboot_app, deploy_springboot_app, is_rest_only_capability,
+                                      provision_rest_capability)
 from utils.util import Util
 from utils.env import ENV
 from utils.helper import Helper
@@ -378,6 +382,27 @@ def _cp_url_and_token(cli_handler):
     return (cp_url or None), (token or None)
 
 
+def unregister_dataplane(cli_handler, dp_name, other_args=None, report=None):
+    """Unregister a Data Plane, then drop its report record once it is gone from the CP.
+
+    GUI Automation's Delete DataPlane removes the record (PCP-28817): without that a later
+    "Create DataPlane" skips the creation because the report still says it exists.
+    """
+    result = cli_handler.dataplane.unregister_dataplane(dp_name, other_args=other_args)
+    # Only a confirmed absence drops the record. A failed lookup (expired token, network
+    # error) must not: the Data Plane may still be registered, and without the record a
+    # later "Create DataPlane" would try to register it again.
+    if not cli_handler.dataplane.is_dataplane_absent(dp_name):
+        ColorLogger.warning(f"DataPlane '{dp_name}' is still registered, or that could not be "
+                            f"confirmed; its report record is kept")
+        return result
+    if report is None:
+        from utils.report import ReportYaml as report
+    report.remove_dataplane(dp_name)
+    ColorLogger.success(f"DataPlane '{dp_name}' is not registered; its report record is removed")
+    return result
+
+
 def create_o11y_resources(cli_handler, dp_name):
     """Create the Global observability resources, and link a DataPlane to them if one is named.
 
@@ -450,6 +475,7 @@ def run_cli_script():
     auto_case = request.args.get('case')
     dp_name = request.args.get('TIBCOP_CLI_DP_NAME')
     app_id = request.args.get('TIBCOP_CLI_APP_ID')
+    app_name = request.args.get('TIBCOP_CLI_APP_NAME')
     capability_id = request.args.get('TIBCOP_CLI_CAPABILITY_ID')
     storage_resource_id = request.args.get('TIBCOP_CLI_STORAGE_RESOURCE_ID')
     ingress_resource_id = request.args.get('TIBCOP_CLI_INGRESS_RESOURCE_ID')
@@ -527,6 +553,11 @@ def run_cli_script():
     # from the request) so an unauthenticated caller cannot inject process-control env vars
     # such as NODE_OPTIONS into the child process (TPSEC-134/f023).
     env_vars = set_env_vars_from_request(request.args, True, allowed_prefixes=("TIBCOP_CLI_",))
+    # The REST paths (ActiveSpaces / Spring Boot, PCP-28817) use only the URL and token the
+    # caller sent - never a token inherited from the server's environment, so a request
+    # naming another host cannot pair it with an ambient credential.
+    rest_cp_url = request.args.get("TIBCOP_CLI_CPURL")
+    rest_token = request.args.get("TIBCOP_CLI_OAUTH_TOKEN")
     try:
         cli_handler = TibcopCLI(env_vars)
     except RuntimeError as e:
@@ -540,14 +571,16 @@ def run_cli_script():
     case_function_map = {
         "kubectl:list-cluster-resources": lambda: cli_handler.kubectl.list_cluster_resources(),
         "tplatform:list-dataplanes": lambda: cli_handler.dataplane.list_dataplanes(other_args=other_args),
-        "tplatform:register-k8s-dataplane": lambda: cli_handler.dataplane.register_k8s_dataplane(dp_name, other_args=other_args),
+        # Waits for the Data Plane to turn green, as GUI Create K8s DataPlane does (PCP-28817).
+        "tplatform:register-k8s-dataplane": lambda: register_k8s_dataplane_and_wait(
+            cli_handler, dp_name, lambda: cli_handler.dataplane.register_k8s_dataplane(dp_name, other_args=other_args)),
         "tplatform:register-control-tower-dataplane": lambda: cli_handler.dataplane.register_control_tower_dataplane(
             dp_name, dp_namespace, dp_service_account_name,
             storage_resource_name, storage_class_name, storage_resource_description,
             ingress_resource_name, ingress_controller, ingress_class_name,
             ingress_resource_description, fqdn, other_args
         ),
-        "tplatform:unregister-dataplane": lambda: cli_handler.dataplane.unregister_dataplane(dp_name, other_args=other_args),
+        "tplatform:unregister-dataplane": lambda: unregister_dataplane(cli_handler, dp_name, other_args=other_args),
         "tplatform:list-apps": lambda: cli_handler.app.list_apps(dp_name, other_args=other_args),
         "tplatform:list-capabilities": lambda: cli_handler.capability.list_capabilities(dp_name, other_args=other_args),
         "tplatform:list-resource-instances": lambda: cli_handler.resource.list_resource_instances(dp_name, other_args=other_args),
@@ -559,7 +592,17 @@ def run_cli_script():
         # from the Web UI has been mis-wired ever since gateway_resource_id was inserted.
         # This is a real behaviour change nobody asked for, and it is called out in the
         # CHANGELOG as such. Keywords also mean the EMS parameters below cannot re-open it.
-        "provision-capability": lambda: cli_handler.capability.provision_capability(
+        # ActiveSpaces / Spring Boot: tibcop cannot provision them, so they go through the
+        # REST implementations CLI-mode pipelines use (PCP-28817). The other five stay on tibcop.
+        "provision-capability": lambda: provision_rest_capability(
+            cli_handler, dp_name, capability_id,
+            rest_cp_url, rest_token,
+            storage_resource_id=storage_resource_id,
+            route_resource_id=ingress_resource_id,
+        ) if is_rest_only_capability(capability_id) else provision_capability_with_runtime(
+            # BWCE / BW5CE / Flogo also get their runtime (version, Flogo connector), as GUI
+            # Automation's Provision case provisions it (PCP-28817).
+            cli_handler, dp_name, capability_id, lambda: cli_handler.capability.provision_capability(
             dp_name, capability_id,
             storage_resource_id=storage_resource_id,
             ingress_resource_id=ingress_resource_id,
@@ -571,7 +614,7 @@ def run_cli_script():
             ems_name=ems_name,
             ems_sizing=ems_sizing,
             ems_use=ems_use,
-        ),
+        )),
         "delete-capability-instance": lambda: cli_handler.capability.delete_capability_instance(
             dp_name, capability_id, other_args
         ),
@@ -594,8 +637,10 @@ def run_cli_script():
         "bwce:deploy-app": lambda: cli_handler.bwce.deploy_app(
             dp_name, dp_namespace or f"{dp_name}ns", deploy_config_file, other_args
         ),
-        "bwce-build-and-deploy": lambda: cli_handler.bwce.build_and_deploy_app(
-            dp_name, ear_file_path, deploy_config_file, dp_namespace, other_args
+        # The three *-build-and-deploy cases also make the endpoint public and test it when
+        # the payload starts the app, like GUI Automation's "Create And Start App" (PCP-28817).
+        "bwce-build-and-deploy": lambda: build_deploy_and_test(
+            cli_handler, "BWCE", dp_name, dp_namespace, ear_file_path, deploy_config_file, other_args
         ),
         "flogo:list-versions": lambda: cli_handler.flogo.list_versions(dp_name, other_args),
         "flogo:provision-version": lambda: cli_handler.flogo.provision_version(dp_name, flogo_version, other_args),
@@ -605,8 +650,8 @@ def run_cli_script():
         "flogo:deploy-app": lambda: cli_handler.flogo.deploy_app(
             dp_name, dp_namespace or f"{dp_name}ns", deploy_config_file, None, other_args
         ),
-        "flogo-build-and-deploy": lambda: cli_handler.flogo.build_and_deploy_app(
-            dp_name, ear_file_path, deploy_config_file, dp_namespace, other_args
+        "flogo-build-and-deploy": lambda: build_deploy_and_test(
+            cli_handler, "FLOGO", dp_name, dp_namespace, ear_file_path, deploy_config_file, other_args
         ),
         "bw5ce:list-versions": lambda: cli_handler.bw5ce.list_versions(dp_name, other_args),
         "bw5ce:provision-version": lambda: cli_handler.bw5ce.provision_version(dp_name, bwce_version, other_args),
@@ -616,9 +661,17 @@ def run_cli_script():
         "bw5ce:deploy-app": lambda: cli_handler.bw5ce.deploy_app(
             dp_name, dp_namespace or f"{dp_name}ns", deploy_config_file, other_args
         ),
-        "bw5ce-build-and-deploy": lambda: cli_handler.bw5ce.build_and_deploy_app(
-            dp_name, ear_file_path, deploy_config_file, dp_namespace, other_args
-        )
+        "bw5ce-build-and-deploy": lambda: build_deploy_and_test(
+            cli_handler, "BW5CE", dp_name, dp_namespace, ear_file_path, deploy_config_file, other_args
+        ),
+        # tibcop cannot build or deploy Spring Boot: the REST hook the pipeline uses, for the
+        # bundled sample app only (PCP-28817; a custom jar stays on GUI Automation).
+        "springboot-build-and-deploy": lambda: deploy_springboot_app(
+            cli_handler, dp_name, dp_namespace, rest_cp_url, rest_token,
+        ),
+        # Delete by app name through the SB public API (DELETE /v1/dp/apps/{appId}, PCP-28817),
+        # as GUI Automation's "Delete Spring Boot App" does.
+        "springboot-delete-app": lambda: delete_springboot_app(dp_name, app_name, rest_cp_url, rest_token),
     }
     case_func = case_function_map.get(auto_case)
 
@@ -829,6 +882,32 @@ def get_env():
         if key in safe:
             safe[key] = _strip_url_userinfo(safe[key])
     return jsonify(safe)
+
+# --- PCP-25543: Test Tools tab -------------------------------------------------------------
+# Test web consoles the on-prem base recipe can install next to the Automation Hub (PCP-25073,
+# GUI_TP_MCP_TEST_TOOLS_INSTALL). Detection is by helm release, not by that recipe flag: the
+# pod's env does not carry the flag, and unchecking it does not uninstall the consoles.
+# key -> (helm release, namespace). The UI owns names, icons and the sibling-host URLs.
+TEST_TOOLS = {
+    "mcp_hub_console": ("test-console", "test-console"),
+    "agent_orchestrator": ("agent-orchestrator", "agent-orchestrator"),
+}
+
+
+@app.route('/get_test_tools')
+def get_test_tools():
+    """{key: true|false} per test tool; true only when its helm release is "deployed". A failed
+    helm call (logged by the helper) counts as not installed, so the tab hides instead of
+    breaking the page."""
+    statuses = Helper.get_helm_release_statuses(list(TEST_TOOLS.values()))
+    installed = {}
+    for key, (release, namespace) in TEST_TOOLS.items():
+        status = statuses.get((release, namespace))
+        installed[key] = status == "deployed"
+        if status and not installed[key]:
+            print(f"[INFO] Test tool {key} not shown: helm release {release} -n {namespace} "
+                  f"status={status}")
+    return jsonify(installed)
 
 @app.route('/upload', methods=['POST'])
 def upload_file():

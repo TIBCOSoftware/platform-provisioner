@@ -27,7 +27,13 @@ class AppEndpointApi:
     def __init__(self, rest: CpRestApi):
         self.rest = rest
 
-    def test_app_endpoint(self, dp_name, capability, app_name, endpoint_path, method='GET', data=None):
+    def test_app_endpoint(self, dp_name, capability, app_name, endpoint_path, method='GET', data=None,
+                          allow_fallback=True, request_endpoint=True):
+        # allow_fallback=False (PCP-28817, the Hub CLI tab): an app not found by name is a
+        # failure. The default keeps the pipeline's long-standing first-app fallback; in the
+        # tab that fallback could make an unrelated app's endpoint public.
+        # request_endpoint=False (PCP-28817): make the endpoint public and stop - for an app
+        # whose API is unknown (a user-uploaded file), any request would be a guess.
         """Test an app endpoint via REST API.
 
         Steps:
@@ -36,7 +42,10 @@ class AppEndpointApi:
         3. POST /v1/dp/apps/{appId}/endpoints/public - make public
         4. curl the actual endpoint
         """
-        ColorLogger.info(f"Testing {capability} app '{app_name}' endpoint '{endpoint_path}' via REST API...")
+        if request_endpoint:
+            ColorLogger.info(f"Testing {capability} app '{app_name}' endpoint '{endpoint_path}' via REST API...")
+        else:
+            ColorLogger.info(f"Making {capability} app '{app_name}' endpoint public via REST API (no request)...")
 
         try:
             apps_data = self.rest.call_cp_rest_api(capability, dp_name, 'public/v1/dp/apps')
@@ -52,6 +61,9 @@ class AppEndpointApi:
                     actual_app_name = app.get('name') or app.get('appName') or app_name
                     break
 
+            if not app_id and not allow_fallback:
+                ColorLogger.error(f"App '{app_name}' not found in {capability}, not testing any other app")
+                return False
             if not app_id and len(apps_data) > 0:
                 first_app = apps_data[0]
                 app_id = first_app.get('id') or first_app.get('appId')
@@ -106,6 +118,7 @@ class AppEndpointApi:
                 ColorLogger.info(f"No endpoint port info found, using default port 9999")
                 port_mappings = [{'port': 9999, 'servicePath': '/', 'isPublic': True}]
 
+            made_public = is_already_public
             if is_already_public:
                 ColorLogger.success(f"Endpoint already public for app '{app_name}'")
                 ReportYaml.set_capability_app_info(dp_name, capability.lower(), app_name, "endpointPublic", True)
@@ -135,6 +148,7 @@ class AppEndpointApi:
                 if public_result is not None:
                     message = public_result.get('message', '') if isinstance(public_result, dict) else str(public_result)
                     ColorLogger.success(f"Made endpoint public for app '{app_name}': {message}")
+                    made_public = True
                     ReportYaml.set_capability_app_info(dp_name, capability.lower(), app_name, "endpointPublic", True)
                 else:
                     ColorLogger.warning(f"Make endpoint public API returned no data for '{app_name}', continuing anyway...")
@@ -143,6 +157,21 @@ class AppEndpointApi:
                 endpoint_url = public_endpoint_url.rstrip('/') + endpoint_path
             else:
                 endpoint_url = f"https://{fqdn}{endpoint_path}"
+            if not request_endpoint:
+                # Without a request, the make-public call is the whole check, so trust the
+                # outcome, not the call: call_cp_rest_api returns a 4xx/5xx JSON body as if
+                # it succeeded. Re-read the endpoints and require the public flag.
+                if made_public and not is_already_public:
+                    after = self.rest.call_cp_rest_api(capability, dp_name, f'public/v1/dp/apps/{app_id}/endpoints')
+                    made_public = isinstance(after, dict) and bool(after.get('isPublicEndpointenabled'))
+                    for ep in (after or {}).get('endpointsInfo', []) if isinstance(after, dict) else []:
+                        public_endpoint_url = ep.get('publicEndpoint') or public_endpoint_url
+                if not made_public:
+                    ColorLogger.error(f"Could not make the endpoint of app '{app_name}' public")
+                    return False
+                ColorLogger.success(f"App '{app_name}' endpoint is public at "
+                                    f"{public_endpoint_url or f'https://{fqdn}/'} (not requested)")
+                return True
             ColorLogger.info(f"Testing endpoint URL: {endpoint_url}")
 
             token = self.rest.base.CUSTOM_ENV.get('TIBCOP_CLI_OAUTH_TOKEN') or os.environ.get('TIBCOP_CLI_OAUTH_TOKEN')

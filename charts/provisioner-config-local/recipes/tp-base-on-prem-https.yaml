@@ -77,7 +77,7 @@ meta:
 
     # third party tools version
     GUI_TP_THIRD_PARTY_VERSION_INGRESS_NGINX: 4.14.1
-    GUI_TP_THIRD_PARTY_VERSION_TRAEFIK: 39.0.2
+    GUI_TP_THIRD_PARTY_VERSION_TRAEFIK: 41.6.0
     GUI_TP_THIRD_PARTY_VERSION_HAPROXY: 1.47.3
     GUI_TP_THIRD_PARTY_VERSION_NGINX_GATEWAY: 2.3.0
     GUI_TP_THIRD_PARTY_VERSION_ISTIO: 1.28.2
@@ -90,6 +90,11 @@ meta:
     GUI_TP_INSTALL_POSTGRES: true
     GUI_TP_DB_USER_NAME: postgres
     GUI_TP_DB_PASSWORD: postgres
+    # PCP-26244, opt-in: generate the CP DB superuser password in-cluster. When true, a random per-box
+    # value goes into the Secret <TP_EXT_NAMESPACE>/postgresql-superuser and PostgreSQL reads it from
+    # there (GUI_TP_DB_PASSWORD is then ignored); the CP recipe must set the same flag. Default false
+    # keeps today's behaviour exactly.
+    GUI_TP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER: false
     GUI_TP_DB_NAME: postgres
     GUI_TP_DB_TLS_ENABLED: false
 
@@ -100,11 +105,35 @@ meta:
 
     # Oracle setup env
     GUI_TP_ORACLE_PASSWORD: oracle
-    GUI_TP_ORACLE_CHART_VERSION: "1.21.0-alpha.001-PCP-22526"
+    GUI_TP_ORACLE_VERSION: 19c # 19c | 23ai
+    GUI_TP_ORACLE_CHART_VERSION: "1.21.0-alpha.004-PCP-25899"
 
     # CP automation
     GUI_TP_AUTOMATION_DOCKER_IMAGE_REPO: "ghcr.io/tibcosoftware/platform-provisioner/platform-provisioner"
-    GUI_TP_AUTOMATION_DOCKER_IMAGE_TAG: 1.7.95-auto-on-prem-jammy
+    GUI_TP_AUTOMATION_DOCKER_IMAGE_TAG: 1.7.138-auto-on-prem-jammy
+
+    # MCP Hub test tooling: the test console + Agent Orchestrator (PCP-25073). Test tooling, not
+    # product components: the Agent Orchestrator tag is fixed, bumped by a platform-provisioner PR.
+    GUI_TP_MCP_TEST_TOOLS_INSTALL: false
+    GUI_TP_MCP_TEST_AUTORUN: "full" # off | smoke | full — run the MCP Hub tests once the install is ready
+    # Not on the menu: override them in the recipe.
+    # PCP-27086: the test packages the auto-run starts, one after the other (comma list, e.g.
+    # "tp-mcp-hub,tp-o11y-service"), in the auto-run's mode — or, PCP-27685, each in its own:
+    # "tp-mcp-hub:smoke,tp-o11y-service:full", which wins over GUI_TP_MCP_TEST_AUTORUN even when that
+    # is off (`<id>:off` skips one). Empty = the MCP Hub only.
+    # The GCP k3s pipeline sets it from its per-package "Run … tests after install" radios.
+    GUI_TP_MCP_TEST_AUTORUN_PACKAGES: ""
+    # auto (PCP-25483): install the newest main-* console build; the console finds the installed MCP Hub's
+    # test image (tp-mcp-hub-e2e:<Hub tag>) itself (tp-mcp-hub PCP-26599). Any other value is an explicit
+    # tag, used as-is.
+    GUI_TP_MCP_TEST_CONSOLE_IMAGE_TAG: auto
+    GUI_TP_MCP_TEST_CONSOLE_AUTH: "none" # none | token — token requires a bearer (Secret test-console-auth)
+    # The OpenAI key the console's LLM cases use (PCP-26865). Empty by default; the GCP install sets it
+    # from the provisioner's own Secret.
+    GUI_TP_MCP_TEST_OPENAI_API_KEY: ""
+    # The installer's GitHub token (PCP-28985). Empty by default; the headless on-prem install sets it
+    # (tp-install-on-prem.sh). The test console reads the QA code (tibco/tp-cp-web-tests) with it.
+    GUI_GITHUB_TOKEN: ""
 
     # langfuse
     GUI_TP_LANGFUSE_NAMESPACE: langfuse-system
@@ -182,7 +211,7 @@ meta:
 
     # third party tools version
     TP_THIRD_PARTY_VERSION_INGRESS_NGINX: ${GUI_TP_THIRD_PARTY_VERSION_INGRESS_NGINX:-"4.14.1"} # release: https://github.com/kubernetes/ingress-nginx/releases
-    TP_THIRD_PARTY_VERSION_TRAEFIK: ${GUI_TP_THIRD_PARTY_VERSION_TRAEFIK:-"39.0.2"} # release: https://github.com/traefik/traefik-helm-chart/releases
+    TP_THIRD_PARTY_VERSION_TRAEFIK: ${GUI_TP_THIRD_PARTY_VERSION_TRAEFIK:-"41.6.0"} # release: https://github.com/traefik/traefik-helm-chart/releases
     TP_THIRD_PARTY_VERSION_HAPROXY: ${GUI_TP_THIRD_PARTY_VERSION_HAPROXY:-"1.47.3"} # release: https://github.com/haproxytech/helm-charts/releases
     TP_THIRD_PARTY_VERSION_NGINX_GATEWAY: ${GUI_TP_THIRD_PARTY_VERSION_NGINX_GATEWAY:-"2.3.0"} # release: https://github.com/nginx/nginx-gateway-fabric/releases
     TP_THIRD_PARTY_VERSION_ISTIO: ${GUI_TP_THIRD_PARTY_VERSION_ISTIO:-"1.28.2"} # release: https://github.com/istio/istio/releases
@@ -196,6 +225,8 @@ meta:
     TP_INSTALL_POSTGRES: ${GUI_TP_INSTALL_POSTGRES:-"true"}
     TP_DB_USER_NAME: ${GUI_TP_DB_USER_NAME:-"postgres"}
     TP_DB_PASSWORD: ${GUI_TP_DB_PASSWORD:-"postgres"}
+    TP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER: ${GUI_TP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER:-"false"}
+    TP_DB_SUPERUSER_SECRET: $(if [[ "${GUI_TP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER:-false}" == "true" ]]; then echo "postgresql-superuser"; fi)
     TP_DB_NAME: ${GUI_TP_DB_NAME:-"postgres"}
     TP_DB_TLS_ENABLED: ${GUI_TP_DB_TLS_ENABLED:-"false"}
 
@@ -207,13 +238,52 @@ meta:
     # Oracle setup env. TP_INSTALL_ORACLE is derived from the engine selector because a
     # helm-install condition is compared against the literal string true or false.
     TP_INSTALL_ORACLE: $(if [[ "${TP_DB_ENGINE}" == "oracle" ]]; then echo true; else echo false; fi)
-    TP_ORACLE_PASSWORD: ${GUI_TP_ORACLE_PASSWORD:-"oracle"}
-    TP_ORACLE_CHART_VERSION: ${GUI_TP_ORACLE_CHART_VERSION:-"1.21.0-alpha.001-PCP-22526"}
+    TP_ORACLE_PASSWORD: "${GUI_TP_ORACLE_PASSWORD:-oracle}"
+    TP_ORACLE_VERSION: ${GUI_TP_ORACLE_VERSION:-"19c"} # 19c | 23ai
+    # The image and the database names are ONE coherent set per version, and the CHART
+    # owns that set: database.version selects the registry, the repository, the tag and
+    # the image lineage together with the sid and pdb that image boots with. The image is
+    # deliberately NOT restated here. A second copy of a registry/repository/tag in this
+    # recipe is a second source of truth for the same fact, and the two compose into an
+    # image reference that renders cleanly and cannot be pulled. Only the names are
+    # repeated, and only as an assertion the chart re-checks against its own preset.
+    TP_ORACLE_SID: $(if [[ "${TP_ORACLE_VERSION}" == "19c" ]]; then echo "ORCLCDB"; else echo "FREE"; fi)
+    TP_ORACLE_PDB: $(if [[ "${TP_ORACLE_VERSION}" == "19c" ]]; then echo "ORCLPDB1"; else echo "FREEPDB1"; fi)
+    # The version presets live INSIDE this chart, so it has to be the one that carries
+    # them: an older on-premises-third-party takes database.version as an unknown key and
+    # drops it, leaving every sizing and health knob on the other version's value.
+    TP_ORACLE_CHART_VERSION: ${GUI_TP_ORACLE_CHART_VERSION:-"1.21.0-alpha.004-PCP-25899"}
 
     # CP automation
     TP_AUTOMATION_DOCKER_IMAGE_REPO: ${GUI_TP_AUTOMATION_DOCKER_IMAGE_REPO:-""}
     TP_AUTOMATION_DOCKER_IMAGE_TAG: ${GUI_TP_AUTOMATION_DOCKER_IMAGE_TAG:-""}
     TP_IS_CERT_SELF_SIGNED: ${GUI_TP_IS_CERT_SELF_SIGNED:-"false"}
+
+    # MCP Hub test tooling (PCP-25073). Namespaces and releases match the dev-loop installers
+    # (tp-mcp-hub `make automation-console-install-gcp`), so either route upgrades the same release.
+    TP_MCP_TEST_TOOLS_INSTALL: ${GUI_TP_MCP_TEST_TOOLS_INSTALL:-false}
+    # The Agent Orchestrator has its own switch (PCP-28389), so it can be installed without the test
+    # console and vice versa. GUI_TP_AGENT_ORCHESTRATOR_INSTALL is deliberately NOT in guiEnv: while it
+    # is unset the AO follows GUI_TP_MCP_TEST_TOOLS_INSTALL, which keeps the on-prem menus and saved
+    # configurations behaving as before (test tools on => AO on). A caller sets it to choose separately.
+    TP_AGENT_ORCHESTRATOR_INSTALL: ${GUI_TP_AGENT_ORCHESTRATOR_INSTALL:-${GUI_TP_MCP_TEST_TOOLS_INSTALL:-false}}
+    TP_MCP_TEST_AUTORUN: ${GUI_TP_MCP_TEST_AUTORUN:-"full"}
+    TP_MCP_TEST_AUTORUN_PACKAGES: ${GUI_TP_MCP_TEST_AUTORUN_PACKAGES:-""}
+    TP_MCP_TEST_CONSOLE_NAMESPACE: test-console
+    TP_MCP_TEST_CONSOLE_IMAGE_REPO: csgprdusw2reposaas.jfrog.io/tibco-platform-docker-dev/tp-test-console
+    TP_MCP_TEST_CONSOLE_IMAGE_TAG: ${GUI_TP_MCP_TEST_CONSOLE_IMAGE_TAG:-"auto"}
+    TP_MCP_TEST_CONSOLE_AUTH: ${GUI_TP_MCP_TEST_CONSOLE_AUTH:-"none"}
+    # Read by the console preDeploy hook with printenv, never pasted into it.
+    TP_MCP_TEST_OPENAI_API_KEY: ${GUI_TP_MCP_TEST_OPENAI_API_KEY:-""}
+    # Read by the console preDeploy hook with printenv, never pasted into it (PCP-28985).
+    TP_MCP_TEST_GITHUB_TOKEN: ${GUI_GITHUB_TOKEN:-""}
+    # The CP user the console's real-env tests log in as: the user the Platform Automation Hub creates
+    # (bootstrap utils/env.py DP_USER_EMAIL / DP_USER_PASSWORD).
+    TP_MCP_TEST_CP_EMAIL: cp-sub1@tibco.com
+    TP_MCP_TEST_CP_PASSWORD: Tibco@123
+    TP_AO_NAMESPACE: agent-orchestrator
+    TP_AO_IMAGE_REPO: csgprdusw2reposaas.jfrog.io/tibco-platform-docker-dev/tp-agent-orchestrator
+    TP_AO_IMAGE_TAG: wip-poc-1-9a3343b
 
     # langfuse
     TP_INSTALL_LANGFUSE: ${GUI_TP_INSTALL_LANGFUSE:-false}
@@ -237,8 +307,76 @@ preTasks:
     fileName: script.sh
     content: |
       case "${TP_DB_ENGINE}" in
-        postgres|oracle)
+        postgres)
           echo "DB engine: ${TP_DB_ENGINE}"
+          ;;
+        oracle)
+          echo "DB engine: ${TP_DB_ENGINE}"
+          # Prove the chart actually DECLARES the oracledb dependency, not merely that
+          # it resolves: the public repo publishes on-premises-third-party without that
+          # subchart, so an exit-code-only check passes and the Oracle pod never appears.
+          if ! helm show chart on-premises-third-party --repo "${TP_CHART_REPO}" --version "${TP_ORACLE_CHART_VERSION}" --username "${TP_CHART_REPO_USER_NAME}" --password "${TP_CHART_REPO_TOKEN}" 2> /dev/null | grep -q oracledb; then
+            echo "ERROR: DB engine is oracle, but on-premises-third-party version"
+            echo "       ${TP_ORACLE_CHART_VERSION} in ${TP_CHART_REPO}"
+            echo "       could not be resolved, or does not declare the oracledb subchart."
+            echo "       The public chart repository publishes this chart WITHOUT that"
+            echo "       subchart, so selecting oracle there installs no Oracle DB at all."
+            echo "       The private repo does have it. Set TP Chart repository to"
+            echo "       https://csgprdusw2reposaas.jfrog.io/artifactory/api/helm/tibco-platform-helm-dev-github"
+            echo "       with a token, or use the postgres engine."
+            exit 1
+          fi
+          # The sid and the pdb belong to the version's image. They are derived from
+          # TP_ORACLE_VERSION, so a mismatch here means the derivation was edited apart;
+          # refuse rather than start a database the Control Plane cannot connect to.
+          case "${TP_ORACLE_VERSION}" in
+            19c)
+              _tp_oracle_expected="ORCLCDB ORCLPDB1"
+              ;;
+            23ai)
+              _tp_oracle_expected="FREE FREEPDB1"
+              ;;
+            *)
+              echo "ERROR: Oracle version must be 19c or 23ai, got: ${TP_ORACLE_VERSION}"
+              exit 1
+              ;;
+          esac
+          if [[ "${TP_ORACLE_SID} ${TP_ORACLE_PDB}" != "${_tp_oracle_expected}" ]]; then
+            echo "ERROR: Oracle version ${TP_ORACLE_VERSION} expects sid/pdb"
+            echo "       ${_tp_oracle_expected}, got"
+            echo "       ${TP_ORACLE_SID} ${TP_ORACLE_PDB}."
+            echo "       A database that boots under different names than the Control Plane"
+            echo "       connects to looks healthy and still fails every connection."
+            exit 1
+          fi
+          # Resolving the chart is not enough. Nothing about the image can be sent from
+          # here at all: the whole preset -- registry, repository, tag, lineage, health
+          # command, first-boot budget, supplementary group, memory/shm/disk -- exists only
+          # inside the chart, and a chart that predates the preset takes database.version as
+          # an unknown key and DROPS it silently. The result is an empty image reference
+          # against the other version's probe and sizes. So refuse a chart that does not
+          # know this version.
+          # Probe the SELECTOR, not the preset table. `helm show values` returns the parent
+          # chart's values only, and the preset table lives in the oracledb subchart so that
+          # one copy cannot silently shadow another -- so the table is not visible here, but
+          # the selector is. That is enough: a chart predating the preset mechanism has no
+          # database.version key at all, which is exactly the case this refuses. A version
+          # outside the supported set cannot reach the chart through this path anyway
+          # (adjust-recipe.sh, the headless installer and the case above all constrain it),
+          # and the chart itself rejects an unknown version at render time.
+          if ! helm show values on-premises-third-party --repo "${TP_CHART_REPO}" --version "${TP_ORACLE_CHART_VERSION}" --username "${TP_CHART_REPO_USER_NAME}" --password "${TP_CHART_REPO_TOKEN}" 2> /dev/null | yq e '.oracledb.database // {} | has("version")' - | grep -qx true; then
+            echo "ERROR: on-premises-third-party version"
+            echo "       ${TP_ORACLE_CHART_VERSION} in ${TP_CHART_REPO}"
+            echo "       does not understand the Oracle version selector."
+            echo "       The image, the health command, the first-boot budget and the"
+            echo "       memory, shm and disk sizes all come from the version preset, so a"
+            echo "       chart that drops database.version has nothing to start and never"
+            echo "       becomes ready."
+            echo "       Set TP Oracle chart version to a chart that has the selector."
+            exit 1
+          fi
+          echo "Oracle version: ${TP_ORACLE_VERSION} (sid ${TP_ORACLE_SID}, pdb ${TP_ORACLE_PDB}; image from the chart preset)"
+          echo "  Select the SAME Oracle version in the Control Plane pipeline."
           ;;
         *)
           echo "ERROR: DB engine must be postgres or oracle, got: ${TP_DB_ENGINE}"
@@ -273,7 +411,7 @@ helmCharts:
     createNamespace: true
 - condition: ${TP_INSTALL_METRICS_SERVER}
   name: metrics-server
-  version: "3.13.0" # release: https://github.com/kubernetes-sigs/metrics-server/blob/master/charts/metrics-server/Chart.yaml
+  version: "3.14.0" # release: https://github.com/kubernetes-sigs/metrics-server/blob/master/charts/metrics-server/Chart.yaml
   repo:
     helm:
       url: https://kubernetes-sigs.github.io/metrics-server/
@@ -361,7 +499,8 @@ helmCharts:
       hub: # for hub
         enabled: false
       service:  # for external-dns
-        type: ${TP_INGRESS_SERVICE_TYPE}
+        spec:
+          type: ${TP_INGRESS_SERVICE_TYPE}
       ingressClass:
         name: traefik
       ingressRoute: # for dashboard http://dashboard.localhost/dashboard/#/
@@ -429,7 +568,8 @@ helmCharts:
         kubernetesGateway:
           enabled: true
       service:
-        type: ${TP_INGRESS_SERVICE_TYPE}
+        spec:
+          type: ${TP_INGRESS_SERVICE_TYPE}
       ingressClass:
         enabled: false
       ports:
@@ -460,7 +600,8 @@ helmCharts:
         kubectl label namespace ${TP_INGRESS_NAMESPACE} networking.platform.tibco.com/non-cp-ns=enable
         
         # Install Gateway API CRDs for HTTPRoute support
-        kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.4.1/standard-install.yaml
+        # v1.6.2 matches the gateway-api pin in traefik v3.7.13 (chart 41.6.0)
+        kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.2/standard-install.yaml
         
         # create default certificate
         kubectl apply -f - <<EOF
@@ -873,6 +1014,9 @@ helmCharts:
       postgresql:
         enabled: true
         auth:
+          # PCP-26244: set only when GUI_TP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER=true; it then wins
+          # over the two password values below (keys postgres-password / password).
+          existingSecret: "${TP_DB_SUPERUSER_SECRET}"
           postgresPassword: ${TP_DB_PASSWORD}
           username: ${TP_DB_USER_NAME}
           password: ${TP_DB_PASSWORD}
@@ -905,6 +1049,24 @@ helmCharts:
         kubectl create ns ${TP_EXT_NAMESPACE}
         kubectl label namespace ${TP_EXT_NAMESPACE} networking.platform.tibco.com/non-dp-ns=enable
         kubectl label namespace ${TP_EXT_NAMESPACE} networking.platform.tibco.com/non-cp-ns=enable
+        # PCP-26244, opt-in (GUI_TP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER=true): generate the CP DB
+        # superuser password in-cluster, once per box, into ${TP_EXT_NAMESPACE}/postgresql-superuser (keys
+        # postgres-password and password, which bitnami reads via auth.existingSecret). Reused on re-runs.
+        # The value only travels through a pipe: never argv, a shell variable, the recipe or the log.
+        # Generate ONLY when the Secret is absent; an existing Secret is reused unchanged (never regenerated
+        # or rotated). bitnami applies the password only when it FIRST initialises the data dir, so if the
+        # Postgres PVC already exists without this Secret, a new value could never match the real DB
+        # password and the CP would break: refuse instead (the flag can only be enabled on a fresh box).
+        if [[ "${TP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER}" == "true" ]] \
+          && ! kubectl get secret -n ${TP_EXT_NAMESPACE} postgresql-superuser >/dev/null 2>&1; then
+          if kubectl get pvc -n ${TP_EXT_NAMESPACE} data-postgresql-0 >/dev/null 2>&1; then
+            echo "ERROR: GUI_TP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER=true, but PostgreSQL data already exists (pvc ${TP_EXT_NAMESPACE}/data-postgresql-0) and there is no ${TP_EXT_NAMESPACE}/postgresql-superuser Secret. The flag can only be enabled on a fresh box: bitnami sets the superuser password only on first init, so a generated value would not match the real one. Turn the flag off for this box."
+            exit 1
+          fi
+          head -c 64 /dev/urandom | base64 | tr -d '/+=\n' | head -c 32 \
+            | sed 's/.*/postgres-password=&\npassword=&/' \
+            | kubectl create secret generic postgresql-superuser -n ${TP_EXT_NAMESPACE} --from-env-file=/dev/stdin
+        fi
 # Optional first-class Redis (PCP-20296): same on-premises-third-party chart, a
 # separate release with redis.enabled and an independent TP_INSTALL_REDIS toggle
 # (default off) so Postgres and Redis can be installed independently.
@@ -992,9 +1154,14 @@ helmCharts:
       global:
         tibco:
           containerRegistry:
-            # Empty registry -> pull the public gvenzl Oracle image from docker.io.
-            # (Oracle image is not yet mirrored to the TIBCO registry.)
-            url: ""
+            # The registry a version's image lives in is part of its preset. A preset that
+            # names its own registry is pinned to it (the 19c image is licensed so that it
+            # cannot be mirrored, so it stays on docker.io); a preset that leaves the
+            # registry empty is mirrored and follows this url like every other image in
+            # the umbrella. So this has to be the real registry, not "".
+            url: "${TP_CONTAINER_REGISTRY_URL}"
+            username: "${TP_CONTAINER_REGISTRY_USER}"
+            password: "${TP_CONTAINER_REGISTRY_PASSWORD}"
             repository: "${TP_CONTAINER_REGISTRY_REPOSITORY}"
         storageClass: ${TP_STORAGE_CLASS}
       postgresql:
@@ -1003,15 +1170,30 @@ helmCharts:
         enabled: false
       oracledb:
         enabled: true
-        imagePullSecrets: []
-        image:
-          repository: gvenzl/oracle-free
-          tag: 23-slim
+        database:
+          # ONE knob. version selects the whole coherent preset: the image registry,
+          # repository, tag and lineage, plus the health command the image actually ships,
+          # the first-boot budget, the supplementary group and the memory/shm/disk sizes.
+          # None of that can be set from here, which is why the pin above has to be a
+          # chart that knows this version. The memory limit and the caps dbca creates the
+          # database with are sized together in the preset, so do not override resources
+          # here: that moves the limit without moving the caps that have to fit inside it.
+          version: ${TP_ORACLE_VERSION}
+          # Restated only as an assertion: the chart compares these against the preset and
+          # fails the render if they name a different version's database. They are never a
+          # second source of truth for a value the preset does not already carry.
+          sid: ${TP_ORACLE_SID}
+          pdb: ${TP_ORACLE_PDB}
         auth:
-          password: ${TP_ORACLE_PASSWORD}
+          password: '${TP_ORACLE_PASSWORD}'
   flags:
     createNamespace: false
-    timeout: 1h
+    # Longer than every other release here, deliberately. First boot of the 19c image runs
+    # dbca to create a whole CDB+PDB, and the chart budgets the startup probe 3600s for it.
+    # helm's clock starts at `helm upgrade --install`, BEFORE the ~2.9GB pull and the
+    # scheduling, so a 1h helm timeout is strictly tighter than the budget the chart
+    # considers acceptable and aborts a database that is still legitimately initialising.
+    timeout: 2h
   hooks:
     preDeploy:
       ignoreErrors: false
@@ -1202,6 +1384,609 @@ helmCharts:
   flags:
     createNamespace: true
     timeout: 1h
+# MCP Hub test console (PCP-25073). Values ported from tp-mcp-hub automation/deploy/console-values.yaml
+# (PCP-25243: install-anywhere — it resolves the Data Plane, Hub and credentials at runtime with its own
+# ServiceAccount, so nothing here depends on CP/DP being installed yet). Read that file before changing
+# anything below: every generic-chart quirk it documents was measured.
+- name: generic-chart # MCP Hub test console
+  version: 1.6.0
+  condition: ${TP_MCP_TEST_TOOLS_INSTALL}
+  namespace: ${TP_MCP_TEST_CONSOLE_NAMESPACE}
+  releaseName: test-console
+  # Test tooling: a bad tag or an unpullable image must not abort CP/DP; a failed install only warns
+  # (2026-10-26: a console image pull failure aborted the whole base install on ins-owen-mcp-76).
+  ignoreErrors: true
+  repo:
+    helm:
+      url: https://test-server.github.yyzd.me
+  cluster:
+    names:
+      - ${TP_CLUSTER_NAME}
+  values:
+    keepPrevious: true
+    content: |
+      deployment:
+        enabled: true
+        # Single writer: two runners on one RWO volume would interleave writes to the same run state.
+        replicas: 1
+        image:
+          repository: ${TP_MCP_TEST_CONSOLE_IMAGE_REPO}
+          # Overridden by the tag the preDeploy hook resolves (values-console-image.yaml, see flags.extra).
+          tag: ${TP_MCP_TEST_CONSOLE_IMAGE_TAG}
+          pullPolicy: IfNotPresent
+        imagePullSecrets:
+          - name: tibco-container-registry-credentials
+        podLabels:
+          networking.platform.tibco.com/kubernetes-api: enable
+          networking.platform.tibco.com/cluster-egress: enable
+          networking.platform.tibco.com/internet-egress: enable
+        # Pod level: fsGroup is pod-only, and runAsUser must be numeric (the image's USER is a name).
+        podSecurityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          fsGroup: 1000
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: false
+          capabilities:
+            drop: ["ALL"]
+          seccompProfile:
+            type: RuntimeDefault
+        ports:
+          http:
+            enabled: true
+            protocol: TCP
+            containerPort: 8080
+        env:
+          - name: PORT
+            value: "8080"
+          - name: CONSOLE_RUN_DIR
+            value: /var/lib/test-console/runs
+          # Upper bound for ONE run. 8h was not enough: with every Flogo/BW sample app up, a full
+          # regression on ins-owen-mcp-98 (PCP-25483) hit the 8h cap with 113 of its 890 tests never
+          # run. 14h leaves headroom over that measured run.
+          - name: CONSOLE_MAX_RUN_MS
+            value: "50400000"
+          # The post-install auto-run is capped by its own variable (default 8h), not by
+          # CONSOLE_MAX_RUN_MS, so the unattended `full` run needs the same 14h.
+          - name: CONSOLE_MAX_AUTORUN_MS
+            value: "50400000"
+          # The one fact the runner cannot discover: the DNS domain the CP lives under.
+          - name: TP_AUTO_CP_DNS_DOMAIN
+            value: "${TP_DNS_DOMAIN}"
+          # The Hub's CP prefixes (PCP-26871). The 1.22 console derives only the origin of MCP_HUB_URL, so without
+          # these its in-browser Hub API calls lose /cp/mcp-hub and get 401 from the CP front door. Newer consoles
+          # derive the same two values themselves, so setting them is right for every console version.
+          - name: MCP_HUB_API_PATH
+            value: "/cp/mcp-hub"
+          - name: MCP_HUB_UI_PATH
+            value: "/cp/mcphub"
+          # Empty = discover the Data Plane from the namespace label.
+          - name: DP_NAME
+            value: ""
+          # none (default): no login, the Platform Automation Hub's model. Anyone who can reach the instance's
+          # ingress can use it (on GCP: the corporate/VDI ranges allowed on :443, not only a tunnel), as
+          # cluster-admin. token: every /api call needs the bearer in Secret test-console-auth.
+          - name: CONSOLE_AUTH
+            value: "${TP_MCP_TEST_CONSOLE_AUTH}"
+          - name: CONSOLE_AUTH_TOKEN
+            valueFrom: { secretKeyRef: { name: test-console-auth, key: CONSOLE_AUTH_TOKEN, optional: true } }
+          # off | smoke | full. The console waits for readiness and picks the tests (PCP-25247).
+          - name: CONSOLE_AUTORUN
+            value: "${TP_MCP_TEST_AUTORUN}"
+          # The packages auto-run starts, in order (PCP-27086), each optionally `<id>:<mode>` (PCP-27685);
+          # empty = the MCP Hub only. Each runs once per install and queues behind the one before; one
+          # not installed says why it did not.
+          - name: CONSOLE_AUTORUN_PACKAGES
+            value: "${TP_MCP_TEST_AUTORUN_PACKAGES}"
+          # How long auto-run waits for the Data Plane and Hub before giving up (console default 30 min).
+          # This console is installed at the very start of the deploy and the Hub only comes up at the
+          # end of it, so the wait has to cover the whole CP + DP + MCP Hub install. Runs start as soon
+          # as everything is ready; the bound only matters when it never is.
+          - name: CONSOLE_AUTORUN_WAIT_MS
+            value: "7200000"
+          # No test package's credentials here (PCP-27245): the CP user, Keycloak, Hub v1 key and LLM keys a
+          # run needs belong to the test package, which names its own Secret in this namespace (the MCP Hub's
+          # is tp-mcp-hub-e2e-credentials, written by the preDeploy hook below; tp-o11y-service's is
+          # o11y-service-e2e-credentials). The console reads it through the Kubernetes API for every step,
+          # so none of it is in the console's environment and a new package needs no change here.
+        volumeMounts:
+          - name: runs
+            mountPath: /var/lib/test-console
+          - name: tmp
+            mountPath: /tmp
+        volumes:
+          - name: runs
+            persistentVolumeClaim:
+              claimName: test-console-runs
+          - name: tmp
+            emptyDir: {}
+        readinessProbe:
+          httpGet: { path: /healthz, port: 8080 }
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        livenessProbe:
+          httpGet: { path: /healthz, port: 8080 }
+          initialDelaySeconds: 20
+          periodSeconds: 30
+          failureThreshold: 6
+        resources:
+          requests:
+            cpu: 500m
+            memory: 1Gi
+            ephemeral-storage: 4Gi
+          limits:
+            cpu: 500m
+            memory: 1Gi
+            ephemeral-storage: 4Gi
+        others:
+          # Must exceed the runner's own 45s shutdown budget.
+          terminationGracePeriodSeconds: 60
+      service:
+        enabled: true
+        ports:
+          http:
+            enabled: true
+            protocol: TCP
+            containerPort: 8080
+            servicePort: 8080
+      pvc:
+        enabled: true
+        name: test-console-runs
+        annotations:
+          helm.sh/resource-policy: keep
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 5Gi
+          # MUST be null: generic-chart defaults it to "", which disables dynamic provisioning.
+          storageClassName: null
+      serviceAccount:
+        enabled: true
+        name: test-console
+      # cluster-admin, like the Automation Hub's auto-sa: it deploys fixtures into DP namespaces and
+      # reads Secrets cluster-wide. Throwaway test instances only.
+      clusterRoleBinding:
+        enabled: true
+        name: test-console
+        roleRef:
+          name: "cluster-admin"
+      ingress:
+        enabled: ${TP_AUTOMATION_INGRESS_ENABLED}
+        spec:
+          ingressClassName: ${TP_PROVISIONER_UI_INGRESS_CLASSNAME}
+          rules:
+            - host: 'test-console.${TP_DNS_DOMAIN}'
+              http:
+                paths:
+                  - path: /
+                    pathType: Prefix
+                    backend:
+                      service:
+                        name: test-console-generic-chart
+                        port:
+                          number: 8080
+      httpRoutes:
+        ui:
+          enabled: ${TP_AUTOMATION_GATEWAY_ENABLED}
+          name: test-console-generic-chart
+          spec:
+            parentRefs:
+            - name: ${TP_GATEWAY_NAME}
+              namespace: ${TP_INGRESS_NAMESPACE}
+            hostnames:
+            - "test-console.${TP_DNS_DOMAIN}"
+            rules:
+            - matches:
+              - path:
+                  type: PathPrefix
+                  value: /
+              backendRefs:
+              - name: test-console-generic-chart
+                port: 8080
+  flags:
+    createNamespace: true
+    timeout: 15m # test tooling: fail fast on a bad tag or an unpullable image instead of holding the base install
+    # Written by the preDeploy hook. extra comes after every --values, so the resolved tag wins over the
+    # recipe value and the previous release's (keepPrevious).
+    extra: --values values-console-image.yaml
+  hooks:
+    preDeploy:
+      ignoreErrors: false
+      base64Encoded: false
+      skip: false
+      content: |
+        _ns="${TP_MCP_TEST_CONSOLE_NAMESPACE}"
+        _release="test-console"
+        _image_repo="${TP_MCP_TEST_CONSOLE_IMAGE_REPO}"
+        # Credentials are read through quoted heredocs, never shell-quoted literals: a value with ' $ or `
+        # cannot break the hook or run as shell.
+        _user="$(cat <<'__PCP25073_VALUE__'
+        ${TP_CONTAINER_REGISTRY_USER}
+        __PCP25073_VALUE__
+        )"
+        _password="$(cat <<'__PCP25073_VALUE__'
+        ${TP_CONTAINER_REGISTRY_PASSWORD}
+        __PCP25073_VALUE__
+        )"
+        if [ -z "${_user}" ] || [ -z "${_password}" ]; then
+          echo "Container Registry Username/Password are empty, but ${_image_repo} is a private image" >&2
+          exit 1
+        fi
+        kubectl get ns "${_ns}" >/dev/null 2>&1 || kubectl create ns "${_ns}" || exit 1
+        # admits this namespace past tibco-cp-base's deny-all, so the console can reach the Hub
+        kubectl label namespace "${_ns}" networking.platform.tibco.com/non-cp-ns=enable --overwrite || exit 1
+        # the image is private; generic-chart only references the pull secret
+        kubectl create secret docker-registry tibco-container-registry-credentials -n "${_ns}" \
+          --docker-server="${_image_repo%%/*}" \
+          --docker-username="${_user}" \
+          --docker-password="${_password}" \
+          --dry-run=client -o yaml | kubectl apply -f - || exit 1
+        _auth="${TP_MCP_TEST_CONSOLE_AUTH}"
+        case "${_auth}" in
+          none) ;;
+          token)
+            # The console's bearer. Minted once and kept, so a re-run does not rotate it. Read it with:
+            # kubectl -n <ns> get secret test-console-auth -o jsonpath='{.data.CONSOLE_AUTH_TOKEN}' | base64 -d
+            _auth_secret="$(kubectl get secret test-console-auth -n "${_ns}" --ignore-not-found -o name)" || exit 1
+            if [ -z "${_auth_secret}" ]; then
+              _token="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+              [ "${#_token}" -eq 48 ] || { echo "could not generate the console token" >&2; exit 1; }
+              kubectl create secret generic test-console-auth -n "${_ns}" --from-literal=CONSOLE_AUTH_TOKEN="${_token}" || exit 1
+              kubectl label secret test-console-auth -n "${_ns}" app.kubernetes.io/instance=${_release} --overwrite || exit 1
+            fi
+            ;;
+          *) echo "MCP Hub test console auth must be none or token (got: ${_auth})" >&2; exit 1 ;;
+        esac
+        # The MCP Hub test package's credentials (PCP-27245: the package's Secret, not the console's): the
+        # CP user its real-env tests log in as. The console reads CP_EMAIL / CP_PASSWORD from this Secret
+        # through the Kubernetes API for every run; it cannot discover them. Created only when absent, so
+        # credentials put there by hand or by the make install are kept.
+        # The OpenAI key for the LLM cases (PCP-26865), when the install was given one: read from the
+        # environment, never pasted into this script, and never echoed.
+        _openai_key="$(printenv TP_MCP_TEST_OPENAI_API_KEY)"
+        _cp_email="$(cat <<'__PCP25073_VALUE__'
+        ${TP_MCP_TEST_CP_EMAIL}
+        __PCP25073_VALUE__
+        )"
+        _cp_password="$(cat <<'__PCP25073_VALUE__'
+        ${TP_MCP_TEST_CP_PASSWORD}
+        __PCP25073_VALUE__
+        )"
+        _creds="$(kubectl get secret tp-mcp-hub-e2e-credentials -n "${_ns}" --ignore-not-found -o name)" || exit 1
+        if [ -z "${_creds}" ]; then
+          kubectl create secret generic tp-mcp-hub-e2e-credentials -n "${_ns}" \
+            --from-literal=CP_EMAIL="${_cp_email}" \
+            --from-literal=CP_PASSWORD="${_cp_password}" \
+            ${_openai_key:+--from-literal=OPENAI_API_KEY="${_openai_key}"} || exit 1
+        elif [ -n "${_openai_key}" ]; then
+          # An existing Secret gains the key only when it has none, so a key set by hand is kept. The
+          # console reads the Secret for every run, so the next run uses it.
+          _has_key="$(kubectl get secret tp-mcp-hub-e2e-credentials -n "${_ns}" -o jsonpath='{.data.OPENAI_API_KEY}')" || exit 1
+          if [ -z "${_has_key}" ]; then
+            _openai_b64="$(printf '%s' "${_openai_key}" | base64 | tr -d '\n')"
+            kubectl patch secret tp-mcp-hub-e2e-credentials -n "${_ns}" --type=merge \
+              -p "{\"data\":{\"OPENAI_API_KEY\":\"${_openai_b64}\"}}" >/dev/null || exit 1
+            echo "Added OPENAI_API_KEY to tp-mcp-hub-e2e-credentials"
+          fi
+        fi
+        # The console's own LLM key (PCP-27453): the AI explanation of failures reads Secret test-console-llm
+        # (tp-mcp-hub automation/runner/ai-settings.mjs), not the package's Secret above. Seeded from the same
+        # key only when that Secret is absent, so a key set on the console page, or cleared there ("Remove
+        # key" keeps the Secret with empty values), is never changed. Not shared with the tests
+        # (SHARE_WITH_TESTS=0); endpoint and model are left to the console's defaults. Never echoed.
+        if [ -n "${_openai_key}" ]; then
+          _llm="$(kubectl get secret test-console-llm -n "${_ns}" --ignore-not-found -o name)" || exit 1
+          if [ -z "${_llm}" ]; then
+            kubectl create secret generic test-console-llm -n "${_ns}" \
+              --from-literal=CONSOLE_LLM_API_KEY="${_openai_key}" \
+              --from-literal=SHARE_WITH_TESTS=0 \
+              --from-literal=UPDATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || exit 1
+            kubectl label secret test-console-llm -n "${_ns}" app.kubernetes.io/managed-by=test-console --overwrite || exit 1
+            echo "Created test-console-llm with the install's OpenAI key"
+          else
+            echo "test-console-llm already exists; left unchanged"
+          fi
+        fi
+        # The QA automation package's credentials (PCP-28985): Secret tp-cp-web-tests-credentials, which the
+        # console's tp-cp-web-tests package (tp-mcp-hub automation/test-package-cpwebtests) reads for every run.
+        # Created when absent with the QA runner's own on-prem defaults (run_automation.sh), base64 as the QA
+        # tests read them -- exactly what tp-mcp-hub scripts/test-console-install-remote.sh section 3b seeds
+        # for a make install. An existing Secret is never replaced.
+        _qa="$(kubectl get secret tp-cp-web-tests-credentials -n "${_ns}" --ignore-not-found -o name)" || exit 1
+        if [ -z "${_qa}" ]; then
+          kubectl create secret generic tp-cp-web-tests-credentials -n "${_ns}" \
+            --from-literal=ADMIN_USER_EMAIL=cp-test@tibco.com \
+            --from-literal=ADMIN_USER_PWD=VGliY29AMTIz \
+            --from-literal=USER_PWD=VGliY29AMjAyNA== || exit 1
+          echo "Created tp-cp-web-tests-credentials with the QA runner's on-prem defaults"
+        fi
+        # GITHUB_RELEASE_TOKEN: the console reads the QA code from GitHub with it, and the CLI suites download
+        # the tibcop CLI from tibco/tp-cli releases with it. It is the installer's GUI_GITHUB_TOKEN, added only
+        # when the Secret has none, so a token set by hand is kept. Read from the environment, never pasted
+        # into this script; it reaches kubectl base64-encoded in a 0600 patch file, never argv or output.
+        _github_token="$(printenv TP_MCP_TEST_GITHUB_TOKEN)"
+        if [ -n "${_github_token}" ]; then
+          _has_gh="$(kubectl get secret tp-cp-web-tests-credentials -n "${_ns}" -o jsonpath='{.data.GITHUB_RELEASE_TOKEN}')" || exit 1
+          if [ -z "${_has_gh}" ]; then
+            # A failed write fails the hook, like every other Secret write here (a configuration error),
+            # where the make install (section 3b) only warns. The patch file is removed on every path.
+            _gh_patch="$(umask 077; mktemp)" || exit 1
+            # A signal ends the hook (the EXIT trap removes the file); it never carries on to write it again.
+            trap 'rm -f "${_gh_patch}"' EXIT
+            trap 'exit 1' INT TERM
+            _gh_rc=0
+            printf '{"data":{"GITHUB_RELEASE_TOKEN":"%s"}}\n' "$(printf '%s' "${_github_token}" | base64 | tr -d '\n')" > "${_gh_patch}" || _gh_rc=1
+            [ "${_gh_rc}" -ne 0 ] || kubectl patch secret tp-cp-web-tests-credentials -n "${_ns}" --type=merge --patch-file "${_gh_patch}" >/dev/null || _gh_rc=1
+            rm -f "${_gh_patch}"
+            trap - EXIT INT TERM
+            [ "${_gh_rc}" -eq 0 ] || exit 1
+            echo "Added GITHUB_RELEASE_TOKEN to tp-cp-web-tests-credentials (the installer's GUI_GITHUB_TOKEN)"
+          else
+            echo "tp-cp-web-tests-credentials already has GITHUB_RELEASE_TOKEN; kept"
+          fi
+        fi
+        unset _github_token
+        # The tp-o11y-service test package's credentials (PCP-26865): the MCP Hub package's CP user, plus the
+        # Elasticsearch password read in-cluster (never from the recipe). The DP's Elasticsearch usually
+        # does not exist yet on a first install; pp-o11y-full.yaml adds it once ES is up. Created when absent;
+        # an existing Secret only gains the keys it lacks, so a value set by hand is kept. Never echoed.
+        # The CP user is the one the MCP Hub package logs in as: taken from tp-mcp-hub-e2e-credentials, so a
+        # login set there by hand is used here too; the recipe values only when that Secret has none.
+        _o11y_email_b64="$(kubectl get secret tp-mcp-hub-e2e-credentials -n "${_ns}" -o jsonpath='{.data.CP_EMAIL}')" || exit 1
+        _o11y_password_b64="$(kubectl get secret tp-mcp-hub-e2e-credentials -n "${_ns}" -o jsonpath='{.data.CP_PASSWORD}')" || exit 1
+        [ -n "${_o11y_email_b64}" ] || _o11y_email_b64="$(printf '%s' "${_cp_email}" | base64 | tr -d '\n')"
+        [ -n "${_o11y_password_b64}" ] || _o11y_password_b64="$(printf '%s' "${_cp_password}" | base64 | tr -d '\n')"
+        _es_b64="$(kubectl get secret dp-config-es-es-elastic-user -n elastic-system --ignore-not-found -o jsonpath='{.data.elastic}')" || _es_b64=""
+        _o11y="$(kubectl get secret o11y-service-e2e-credentials -n "${_ns}" --ignore-not-found -o name)" || exit 1
+        if [ -z "${_o11y}" ]; then
+          _o11y_email="$(printf '%s' "${_o11y_email_b64}" | base64 -d)"
+          _o11y_password="$(printf '%s' "${_o11y_password_b64}" | base64 -d)"
+          _es_password="$(printf '%s' "${_es_b64}" | base64 -d)"
+          kubectl create secret generic o11y-service-e2e-credentials -n "${_ns}" \
+            --from-literal=E2E_EMAIL="${_o11y_email}" \
+            --from-literal=E2E_PASSWORD="${_o11y_password}" \
+            ${_es_password:+--from-literal=E2E_ES_PASSWORD="${_es_password}"} || exit 1
+        else
+          _o11y_data="$(kubectl get secret o11y-service-e2e-credentials -n "${_ns}" -o jsonpath='{.data}')" || exit 1
+          _o11y_patch=""
+          for _k in E2E_EMAIL E2E_PASSWORD E2E_ES_PASSWORD; do
+            case "${_o11y_data}" in *"\"${_k}\":"*) continue ;; esac
+            case "${_k}" in
+              E2E_EMAIL) _v="${_o11y_email_b64}" ;;
+              E2E_PASSWORD) _v="${_o11y_password_b64}" ;;
+              E2E_ES_PASSWORD) _v="${_es_b64}" ;;
+            esac
+            [ -n "${_v}" ] && _o11y_patch="${_o11y_patch:+${_o11y_patch},}\"${_k}\":\"${_v}\""
+          done
+          if [ -n "${_o11y_patch}" ]; then
+            kubectl patch secret o11y-service-e2e-credentials -n "${_ns}" --type=merge \
+              -p "{\"data\":{${_o11y_patch}}}" >/dev/null || exit 1
+            echo "Added missing keys to o11y-service-e2e-credentials"
+          fi
+        fi
+        # generic-chart renders no `strategy`, so the Deployment is RollingUpdate and an upgrade would run the
+        # new pod beside the old one on the same volume (two writers). Switch an existing Deployment to
+        # Recreate before helm upgrades it: no restart (the pod template is unchanged), and helm keeps the
+        # field because the chart never renders it. A first install has nothing to replace.
+        _deploy="$(kubectl get deployment "${_release}-generic-chart" -n "${_ns}" --ignore-not-found -o name)" || exit 1
+        if [ -n "${_deploy}" ]; then
+          kubectl patch "${_deploy}" -n "${_ns}" --type=merge \
+            -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}' || exit 1
+        fi
+        # The console image tag (PCP-25483), handed to helm in values-console-image.yaml. The pod label
+        # records whether the tag was resolved (auto) or given (pinned).
+        # Read from the environment the pipeline exported, not pasted into this script by envsubst: a
+        # pasted value is shell source, so a crafted tag could run before the check below.
+        _tag="$(printenv TP_MCP_TEST_CONSOLE_IMAGE_TAG)"
+        _tag_mode=pinned
+        if [ "${_tag}" = "auto" ]; then
+          _tag_mode=auto
+          _current=""
+          if [ -n "${_deploy}" ]; then
+            _current="$(kubectl get "${_deploy}" -n "${_ns}" \
+              -o jsonpath='{.spec.template.metadata.labels.platform\.tibco\.com/console-image-tag}{" "}{.spec.template.spec.containers[0].image}')" || exit 1
+          fi
+          if [ "${_current%% *}" = "auto" ]; then
+            # A re-run keeps the build the console already runs: resolving again could move it to a newer
+            # build and restart the console, killing a run in progress.
+            _tag="${_current##*:}"
+            echo "MCP Hub test console tag auto: keeping ${_tag}"
+          else
+            # Start on the newest main build. Never a tag
+            # that is not there: the console would sit in ImagePullBackOff.
+            _registry="${_image_repo%%/*}"
+            _image_path="${_image_repo#*/}"
+            _basic="$(printf '%s:%s' "${_user}" "${_password}" | base64 | tr -d '\n')"
+            # The credentials reach curl on stdin, never on its command line.
+            _registry_get() { printf 'header = "Authorization: Basic %s"\n' "${_basic}" | curl -sf --retry 3 --max-time 60 -K - "$@"; }
+            # tp-mcp-hub tags builds with `git rev-parse --short`, which is at least 7 hex characters.
+            _tag="$(_registry_get "https://${_registry}/artifactory/api/storage/${_image_path}?list&deep=0&listFolders=1&mdTimestamps=1" \
+              | yq -p=json '[.files[] | select(.folder and (.uri | test("^/main-[0-9a-f]{7,40}$")))] | sort_by(.lastModified) | reverse | .[0].uri // "" | sub("^/"; "")')"
+            if [ -z "${_tag}" ] || ! _registry_get -o /dev/null \
+                -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+                "https://${_registry}/v2/${_image_path}/manifests/${_tag}"; then
+              echo "Cannot find the newest main-* build of ${_image_repo} for console tag auto; set GUI_TP_MCP_TEST_CONSOLE_IMAGE_TAG to an explicit tag" >&2
+              exit 1
+            fi
+            echo "MCP Hub test console tag auto: ${_tag}"
+          fi
+        fi
+        if ! [[ "${_tag}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+          echo "MCP Hub test console image tag is not a valid tag: ${_tag}" >&2
+          exit 1
+        fi
+        cat > values-console-image.yaml <<__PCP25483_VALUES__ || exit 1
+        deployment:
+          image:
+            tag: "${_tag}"
+          podLabels:
+            platform.tibco.com/console-image-tag: ${_tag_mode}
+        __PCP25483_VALUES__
+        exit 0
+# Agent Orchestrator (PCP-25073): MCP Hub test tooling, not a product component, so it is not on the
+# release train. Values ported from tp-agent-orchestrator helm/tp-agent-orchestrator (values-cp.yaml +
+# templates). It runs in its own namespace, which has no deny-all policy, so the chart's allow-all
+# NetworkPolicy is not needed here.
+- name: generic-chart # Agent Orchestrator
+  version: 1.6.0
+  # Own flag (PCP-28389); falls back to TP_MCP_TEST_TOOLS_INSTALL, see globalEnvVariable.
+  condition: ${TP_AGENT_ORCHESTRATOR_INSTALL}
+  namespace: ${TP_AO_NAMESPACE}
+  releaseName: agent-orchestrator
+  # Test tooling: a bad tag or an unpullable image must not abort CP/DP; a failed install only warns
+  # (2026-10-26: a console image pull failure aborted the whole base install on ins-owen-mcp-76).
+  ignoreErrors: true
+  repo:
+    helm:
+      url: https://test-server.github.yyzd.me
+  cluster:
+    names:
+      - ${TP_CLUSTER_NAME}
+  values:
+    keepPrevious: true
+    content: |
+      deployment:
+        enabled: true
+        # One sqlite writer: two pods would share the same database files.
+        replicas: 1
+        image:
+          repository: ${TP_AO_IMAGE_REPO}
+          tag: ${TP_AO_IMAGE_TAG}
+          pullPolicy: IfNotPresent
+        imagePullSecrets:
+          - name: tibco-container-registry-credentials
+        podLabels:
+          networking.platform.tibco.com/cluster-egress: enable
+          networking.platform.tibco.com/internet-egress: enable
+        ports:
+          http:
+            enabled: true
+            protocol: TCP
+            containerPort: 80
+        env:
+          - name: CONN_DB_PATH
+            value: /app/data/connections.db
+          - name: TEAMS_DB_PATH
+            value: /app/data/teams.db
+        volumeMounts:
+          - name: data
+            mountPath: /app/data
+        volumes:
+          - name: data
+            persistentVolumeClaim:
+              claimName: agent-orchestrator-data
+        readinessProbe:
+          httpGet: { path: /, port: 80 }
+        livenessProbe:
+          httpGet: { path: /, port: 80 }
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 200m
+            memory: 256Mi
+      service:
+        enabled: true
+        ports:
+          http:
+            enabled: true
+            protocol: TCP
+            containerPort: 80
+            servicePort: 80
+      pvc:
+        enabled: true
+        name: agent-orchestrator-data
+        annotations:
+          helm.sh/resource-policy: keep
+        spec:
+          accessModes:
+            - ReadWriteOnce
+          resources:
+            requests:
+              storage: 1Gi
+          # MUST be null: generic-chart defaults it to "", which disables dynamic provisioning.
+          storageClassName: null
+      ingress:
+        enabled: ${TP_AUTOMATION_INGRESS_ENABLED}
+        spec:
+          ingressClassName: ${TP_PROVISIONER_UI_INGRESS_CLASSNAME}
+          rules:
+            - host: 'agent-orchestrator.${TP_DNS_DOMAIN}'
+              http:
+                paths:
+                  - path: /
+                    pathType: Prefix
+                    backend:
+                      service:
+                        name: agent-orchestrator-generic-chart
+                        port:
+                          number: 80
+      httpRoutes:
+        ui:
+          enabled: ${TP_AUTOMATION_GATEWAY_ENABLED}
+          name: agent-orchestrator-generic-chart
+          spec:
+            parentRefs:
+            - name: ${TP_GATEWAY_NAME}
+              namespace: ${TP_INGRESS_NAMESPACE}
+            hostnames:
+            - "agent-orchestrator.${TP_DNS_DOMAIN}"
+            rules:
+            - matches:
+              - path:
+                  type: PathPrefix
+                  value: /
+              backendRefs:
+              - name: agent-orchestrator-generic-chart
+                port: 80
+  flags:
+    createNamespace: true
+    timeout: 15m # test tooling: fail fast on a bad tag or an unpullable image instead of holding the base install
+  hooks:
+    preDeploy:
+      ignoreErrors: false
+      base64Encoded: false
+      skip: false
+      content: |
+        _ns="${TP_AO_NAMESPACE}"
+        _release="agent-orchestrator"
+        _image_repo="${TP_AO_IMAGE_REPO}"
+        # Credentials are read through quoted heredocs, never shell-quoted literals: a value with ' $ or `
+        # cannot break the hook or run as shell.
+        _user="$(cat <<'__PCP25073_VALUE__'
+        ${TP_CONTAINER_REGISTRY_USER}
+        __PCP25073_VALUE__
+        )"
+        _password="$(cat <<'__PCP25073_VALUE__'
+        ${TP_CONTAINER_REGISTRY_PASSWORD}
+        __PCP25073_VALUE__
+        )"
+        if [ -z "${_user}" ] || [ -z "${_password}" ]; then
+          echo "Container Registry Username/Password are empty, but ${_image_repo} is a private image" >&2
+          exit 1
+        fi
+        kubectl get ns "${_ns}" >/dev/null 2>&1 || kubectl create ns "${_ns}" || exit 1
+        kubectl label namespace "${_ns}" networking.platform.tibco.com/non-cp-ns=enable --overwrite || exit 1
+        # the image is private; generic-chart only references the pull secret
+        kubectl create secret docker-registry tibco-container-registry-credentials -n "${_ns}" \
+          --docker-server="${_image_repo%%/*}" \
+          --docker-username="${_user}" \
+          --docker-password="${_password}" \
+          --dry-run=client -o yaml | kubectl apply -f - || exit 1
+        # generic-chart renders no `strategy`, so the Deployment is RollingUpdate and an upgrade would run the
+        # new pod beside the old one on the same volume (two writers). Switch an existing Deployment to
+        # Recreate before helm upgrades it: no restart (the pod template is unchanged), and helm keeps the
+        # field because the chart never renders it. A first install has nothing to replace.
+        _deploy="$(kubectl get deployment "${_release}-generic-chart" -n "${_ns}" --ignore-not-found -o name)" || exit 1
+        if [ -n "${_deploy}" ]; then
+          kubectl patch "${_deploy}" -n "${_ns}" --type=merge \
+            -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}' || exit 1
+        fi
+        exit 0
 - condition: ${TP_INSTALL_CALICO_CNI}
   name: tigera-operator
   namespace: ${TP_NAMESPACE_CALICO}

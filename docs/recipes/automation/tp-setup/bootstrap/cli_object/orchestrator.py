@@ -252,6 +252,9 @@ class TibcopOrchestrator:
         if ENV.TP_AUTO_IS_PROVISION_TIBCOHUB:
             name = ENV.TP_AUTO_GATEWAY_CONTROLLER_TIBCOHUB if use_gateway else ENV.TP_AUTO_INGRESS_CONTROLLER_TIBCOHUB
             route_configs.append(('TIBCOHUB', name, ENV.TP_AUTO_FQDN_TIBCOHUB))
+        if ENV.TP_AUTO_IS_PROVISION_SPRINGBOOT:
+            name = ENV.TP_AUTO_GATEWAY_CONTROLLER_SPRINGBOOT if use_gateway else ENV.TP_AUTO_INGRESS_CONTROLLER_SPRINGBOOT
+            route_configs.append(('SB', name, ENV.TP_AUTO_FQDN_SPRINGBOOT))
 
         route_ids = {}  # capability_key -> resource_id
         for cap_key, resource_name, fqdn in route_configs:
@@ -377,7 +380,9 @@ class TibcopOrchestrator:
                 'app_name': ENV.BWCE_APP_NAME,
                 'deploy_func': self.cli.bwce.build_and_deploy_app,
                 'start_enabled': ENV.TP_AUTO_START_BWCE_APP,
-                'endpoint_path': '/swagger/', 'endpoint_method': 'GET', 'endpoint_data': None,
+                # rest-bwce-1.ear serves POST /resource only; GET /swagger/ was always a 404,
+                # logged as a warning (PCP-28817, verified on CP 1.23).
+                'endpoint_path': '/resource', 'endpoint_method': 'POST', 'endpoint_data': None,
                 'storage_resource_id': storage_resource_id,
                 route_key: route_ids.get('BWCE'),
             })
@@ -401,6 +406,25 @@ class TibcopOrchestrator:
                 'storage_resource_id': storage_resource_id,
                 route_key: route_ids.get('TIBCOHUB'),
             })
+        if ENV.TP_AUTO_IS_PROVISION_SPRINGBOOT:
+            # tibcop cannot provision or deploy SB (PCP-25475), so this task carries its own
+            # REST implementation through the generic hooks below rather than a key check in
+            # the workers. The route resource NAME rides along with its id because making
+            # the endpoint public needs the name and route_ids only holds ids.
+            cap_tasks.append({
+                'key': 'SB', 'report_name': 'sb',
+                'app_name': ENV.SPRINGBOOT_APP_NAME,
+                'provision_func': self.cli.springboot.provision,
+                'custom_deploy': True,
+                'deploy_func': self.cli.springboot.deploy,
+                'start_enabled': ENV.TP_AUTO_START_SPRINGBOOT_APP,
+                'endpoint_path': None,  # SB pings its own endpoint inside deploy_func
+                'storage_resource_id': storage_resource_id,
+                route_key: route_ids.get('SB'),
+                'route_kind': 'gateway' if use_gateway else 'ingress',
+                'route_resource_name': (ENV.TP_AUTO_GATEWAY_CONTROLLER_SPRINGBOOT if use_gateway
+                                        else ENV.TP_AUTO_INGRESS_CONTROLLER_SPRINGBOOT),
+            })
 
         # Phase 1-3: Provision, build/deploy, test (for BWCE/BW5CE/FLOGO)
         if cap_tasks:
@@ -420,6 +444,19 @@ class TibcopOrchestrator:
                 threads.append(t)
             _start_staggered_threads(threads)
 
+        # ActiveSpaces (provision only, PCP-25476). Serial, like EMS: no app, so it does not
+        # fit cap_tasks. Placed after 7a and before 7b so 7b's early return (provisioner pods
+        # not ready) cannot skip it. Always called — the live CP state decides, an existing
+        # instance is reused. A failure raises out of this method (no silent green), which
+        # skips app deployment and EMS below — the run fails anyway; the report is written
+        # only once the AS grid is healthy.
+        if ENV.TP_AUTO_IS_PROVISION_AS:
+            self.cli.activespaces.provision(dp_name, storage_resource_id)
+            with self.report_lock:
+                ReportYaml.set_capability(dp_name, "as")
+            ColorLogger.success(f"ActiveSpaces capability provisioned for '{dp_name}'")
+
+        if cap_tasks:
             # Phase 2: Concurrent build & deploy (staggered start)
             # Only run for capabilities that have a deploy_func (skip provision-only like TIBCOHUB)
             deploy_tasks = [t for t in cap_tasks if t.get('deploy_func')]
@@ -483,23 +520,33 @@ class TibcopOrchestrator:
 
 
     def _provision_worker(self, dp_name, task, results):
-        """Provision a single capability in a thread."""
+        """Provision a single capability in a thread.
+
+        A task with a 'provision_func(dp_name, task) -> bool' provisions itself, and is called even
+        when the report already records the capability: it checks the live CP state and
+        waits for readiness, which its deploy step depends on. Others go through tibcop.
+        """
         key = task['key']
         report_name = task['report_name']
         try:
-            # Check report: skip if capability already provisioned
-            if ReportYaml.is_capability_for_dataplane_created(dp_name, report_name):
-                ColorLogger.success(f"[{key}] Capability already provisioned (from report), skipping")
-                results[key] = True
-                return
+            provision_func = task.get('provision_func')
+            if provision_func:
+                ColorLogger.info(f"[{key}] Provisioning capability (live CP state decides, not the report)...")
+                success = provision_func(dp_name, task)
+            else:
+                # Check report: skip if capability already provisioned
+                if ReportYaml.is_capability_for_dataplane_created(dp_name, report_name):
+                    ColorLogger.success(f"[{key}] Capability already provisioned (from report), skipping")
+                    results[key] = True
+                    return
 
-            ColorLogger.info(f"[{key}] Provisioning capability...")
-            success = self.cli.capability.provision_capability(
-                dp_name, key,
-                storage_resource_id=task.get('storage_resource_id'),
-                ingress_resource_id=task.get('ingress_resource_id'),
-                gateway_resource_id=task.get('gateway_resource_id'),
-            )
+                ColorLogger.info(f"[{key}] Provisioning capability...")
+                success = self.cli.capability.provision_capability(
+                    dp_name, key,
+                    storage_resource_id=task.get('storage_resource_id'),
+                    ingress_resource_id=task.get('ingress_resource_id'),
+                    gateway_resource_id=task.get('gateway_resource_id'),
+                )
             if success:
                 with self.report_lock:
                     ReportYaml.set_capability(dp_name, report_name)
@@ -520,6 +567,17 @@ class TibcopOrchestrator:
         app_name = task['app_name']
         start_enabled = task.get('start_enabled', True)
         try:
+            if task.get('custom_deploy'):
+                # A custom_deploy task never takes the report-based skip below: the report
+                # cannot tell whether the capability instance behind it was replaced since
+                # (provision_func checks live state and may have created a new one), so a
+                # "deploySucceeded" from an earlier run proves nothing about the current
+                # instance. Its deploy_func is idempotent against live state instead.
+                ColorLogger.info(f"[{key}] Re-validating app '{app_name}' against live state "
+                                 f"(the report does not short-circuit this task)")
+                self._custom_deploy(dp_name, dp_namespace, task, results)
+                return
+
             # Skip ONLY if the last run deployed this app SUCCESSFULLY and with THIS SAME
             # toggle. Both come from fields this code writes; 'status' is the platform's
             # own wording (an unbounded _get_app_state string) and is deliberately NOT a
@@ -618,6 +676,49 @@ class TibcopOrchestrator:
             ColorLogger.error(f"[{key}] Deploy error: {e}")
             traceback.print_exc()
             results[key] = False
+
+    def _custom_deploy(self, dp_name, dp_namespace, task, results):
+        """Run a custom_deploy task's deploy_func(dp_name, dp_namespace, task) -> report fields.
+
+        The task deploys itself (no upload/ file, no JSON deploy config). Unlike the tibcop
+        path, an EXCEPTION from deploy_func is recorded as a failed deploy too (status
+        Failure, deploySucceeded false), not merely logged: otherwise the report would keep
+        the previous run's success fields for a chain that just broke. deploySucceeded true
+        is written only from a returned dict, i.e. after deploy_func completed its whole chain.
+        """
+        key = task['key']
+        report_name = task['report_name']
+        app_name = task['app_name']
+        start_enabled = task.get('start_enabled', True)
+        try:
+            ColorLogger.info(f"[{key}] Building and deploying app...")
+            fields = task['deploy_func'](dp_name, dp_namespace, task)
+            if not isinstance(fields, dict) or not fields.get('status'):
+                raise RuntimeError(f"deploy_func returned no report fields ({type(fields).__name__})")
+        except Exception as e:
+            ColorLogger.error(f"[{key}] Deploy error: {e}")
+            traceback.print_exc()
+            with self.report_lock:
+                ReportYaml.set_capability_app(dp_name, report_name, app_name)
+                ReportYaml.set_capability_app_info(dp_name, report_name, app_name, "status", "Failure")
+                ReportYaml.set_capability_app_info(dp_name, report_name, app_name, "deploySucceeded", False)
+                ReportYaml.set_capability_app_info(dp_name, report_name, app_name, "startEnabled", start_enabled)
+                # Clear an earlier run's success fields: a failed chain proves none of them.
+                ReportYaml.set_capability_app_info(dp_name, report_name, app_name, "endpointPublic", False)
+                ReportYaml.set_capability_app_info(dp_name, report_name, app_name, "testedEndpoint", False)
+                ReportYaml.set_capability_app_info(dp_name, report_name, app_name, "publicEndpointUrl", "")
+            ColorLogger.error(f"[{key}] App build and deploy failed")
+            results[key] = False
+            return
+
+        with self.report_lock:
+            ReportYaml.set_capability_app(dp_name, report_name, app_name)
+            for field, value in fields.items():
+                ReportYaml.set_capability_app_info(dp_name, report_name, app_name, field, value)
+            ReportYaml.set_capability_app_info(dp_name, report_name, app_name, "deploySucceeded", True)
+            ReportYaml.set_capability_app_info(dp_name, report_name, app_name, "startEnabled", start_enabled)
+        ColorLogger.success(f"[{key}] App '{app_name}' built and deployed, status: {fields['status']}")
+        results[key] = True
 
     def _wait_and_test_worker(self, dp_name, dp_namespace, task):
         """Wait for an app's pods to be Running, then test its endpoint, in a thread."""

@@ -16,8 +16,6 @@
 
 import re
 
-from playwright.sync_api import expect
-
 from page_object.po_global import PageObjectGlobal
 from utils.color_logger import ColorLogger
 from utils.env import ENV
@@ -121,8 +119,9 @@ class PageObjectMcpHub(PageObjectGlobal):
         """Navigate to the MCP Hub gateways home (the gateway list = index route '/')."""
         url = self._hub_url("/")
         ColorLogger.info(f"Navigating to MCP Hub home: {url}")
-        self.page.goto(url, wait_until="domcontentloaded")
-        if not Util.check_dom_visibility(self.page, self.page.get_by_test_id("dashboard-root"), 3, 30):
+        Util.goto_with_retry(self.page, url, wait_until="domcontentloaded")
+        if not Util.check_dom_visibility_or_reload(
+                self.page, lambda: self.page.get_by_test_id("dashboard-root"), 3, 30):
             Util.exit_error("MCP Hub gateways home (dashboard-root) did not load", self.page, "mcp_hub_home.png")
         self.page.wait_for_timeout(1000)
         ColorLogger.success("Navigated to MCP Hub gateways home")
@@ -140,8 +139,9 @@ class PageObjectMcpHub(PageObjectGlobal):
         route = f"/gateways/{gid}" + (f"/{tab}" if tab else "")
         url = self._hub_url(route)
         ColorLogger.info(f"Navigating to gateway detail: {url}")
-        self.page.goto(url, wait_until="domcontentloaded")
-        if not Util.check_dom_visibility(self.page, self.page.get_by_test_id("dp-detail-root"), 3, 30):
+        Util.goto_with_retry(self.page, url, wait_until="domcontentloaded")
+        if not Util.check_dom_visibility_or_reload(
+                self.page, lambda: self.page.get_by_test_id("dp-detail-root"), 3, 30):
             Util.exit_error(f"Gateway detail page (dp-detail-root) did not load for '{gid}'", self.page, "goto_gateway.png")
         self.page.wait_for_timeout(1000)
 
@@ -195,6 +195,36 @@ class PageObjectMcpHub(PageObjectGlobal):
         name-based lookups never drift apart. The target-DP selection still keys on
         the bare ``dp_name`` (that matches the Data Plane, not the gateway)."""
         return f"gateway-{dp_name}"
+
+    # The Hub's failDeployRow stamps '<Action> failed: <error>' into the row description
+    # ('Provisioning failed: …', 'Deploy failed: …', 'Re-provisioning failed: …', …) and a
+    # successful deploy clears it to ''.
+    _ROW_FAILURE_RE = re.compile(r"^[A-Za-z -]{0,40}\bfailed:", re.I)
+
+    @classmethod
+    def _gateway_row_failed(cls, row):
+        """Whether a Hub gateways-API row records a failed deploy (PCP-25522).
+
+        ``status == 'failed'`` is set by failDeployRow, but the next health-check
+        overwrites it with 'offline' within seconds, so the description prefix is the
+        signal that survives. ``mcpgatewayDeployed`` is NOT a success signal: the
+        backend sets it when the deploy POST is accepted, before provisioning runs.
+
+        The description is ignored on an ``online`` row: an online health-check does
+        not clear it, so a gateway that recovered (or kept serving after a failed
+        upgrade/redeploy) can still carry an old 'Upgrade failed: …'. The few
+        failDeployRow messages without 'failed:' ('… already exists', 'Provisioning
+        succeeded but no capability_instance_id …') are caught only while status is
+        still 'failed'.
+        """
+        if not isinstance(row, dict):
+            return False
+        status = row.get("status")
+        if status == "failed":
+            return True
+        if status == "online":
+            return False
+        return bool(cls._ROW_FAILURE_RE.match(str(row.get("description") or "")))
 
     def _api_get_gateway(self, gateway_id=None, dp_name=None):
         """Fetch a gateway row from the Hub gateways API (deterministic signal, not
@@ -318,9 +348,11 @@ class PageObjectMcpHub(PageObjectGlobal):
         A retry whose prior attempt died in that window (e.g. ``wait_for_gateway_deployed``
         timed out) must reuse the in-progress row, NOT re-run the wizard and leak a
         duplicate — so an in-progress (not-yet-deployed) row is reusable too. We PREFER
-        a fully-deployed row and only fall back to an in-progress one; the status enum is
-        online|offline|unknown (no "failed"), so a genuinely stuck gateway is surfaced by
-        the later ``wait_for_gateway_deployed`` timeout, not masked here.
+        a fully-deployed row and only fall back to an in-progress one. A failed
+        deploy-create row rarely survives to be reused: the Hub's discovery sync (run when
+        the MCP Hub home loads) prunes it — verified live for PCP-25522. If one is reused
+        anyway, the later ``wait_for_gateway_deployed`` failed-row check surfaces it, and a
+        genuinely stuck one hits its timeout — neither is masked here.
 
         Distinct from ``_api_get_gateway(dp_name=…)``, which fails LOUD on >1 match
         because it is a STATUS poll (ambiguity is unsafe there); for idempotency any
@@ -483,6 +515,20 @@ class PageObjectMcpHub(PageObjectGlobal):
         gid = gateway_id or self.gateway_id
         for i in range(max_minutes * 2):  # 30s interval
             row = self._api_get_gateway(gateway_id=gid, dp_name=dp_name)
+            if row and self._gateway_row_failed(row):
+                # PCP-25522: mcpgatewayDeployed is set when the deploy POST is ACCEPTED, so a
+                # gateway whose async provisioning failed still reports it true. Check the
+                # failure first, or a dead gateway passes as deployed and the next step hangs
+                # in the Add-server wizard with no gateway to select.
+                Util.exit_error(
+                    f"MCP Gateway '{row.get('name', '')}' failed to provision per the Hub API "
+                    f"(status={row.get('status')}): "
+                    f"{str(row.get('description') or 'no detail').rstrip('.')}. "
+                    "This is a TP-side failure; check the Hub backend logs (ATMOSPHERE-*) and "
+                    "the Data Plane RBAC/Helm state, fix the cause, then re-run (the Hub's "
+                    "discovery sync drops a failed deploy row, so a re-run registers afresh).",
+                    self.page, "mcp_gateway_provision_failed.png")
+                return None
             if row and row.get("mcpgatewayDeployed"):
                 # PCP-19765: rid is the CURRENT id (via _api_get_gateway's dp_name fallback
                 # it may differ from a superseded placeholder gid). Track it on self AND
@@ -744,7 +790,7 @@ class PageObjectMcpHub(PageObjectGlobal):
         self._wait_for_target_dp_online(dp_name)
 
         ColorLogger.info(f"Deploying MCP Gateway for '{dp_name}' via Register Gateway wizard...")
-        self.page.goto(self._hub_url("/gateways/register"), wait_until="domcontentloaded")
+        Util.goto_with_retry(self.page, self._hub_url("/gateways/register"), wait_until="domcontentloaded")
 
         # Step 1: open the Register wizard. PCP-22027: it is a Fresco MODAL reached by a deep-link
         # - /gateways/register redirects to the gateways list with "?register=true" and
@@ -1179,9 +1225,10 @@ class PageObjectMcpHub(PageObjectGlobal):
         the live CP /resource-metadata/INGRESS response may render it as a
         PrimeReact dropdown (enum). Branch on the presence of a dropdown.
         """
-        controller = ENV.TP_AUTO_INGRESS_CONTROLLER
-        class_name = ENV.TP_AUTO_INGRESS_CONTROLLER_CLASS_NAME
-        fqdn = f"mcp-hub-{dp_name}.{ENV.TP_AUTO_CP_DNS_DOMAIN}"
+        # MCP-Hub-only settings (PCP-26940); they default to the global ingress controller / class and the CP domain.
+        controller = ENV.TP_AUTO_MCP_HUB_INGRESS_CONTROLLER
+        class_name = ENV.TP_AUTO_MCP_HUB_INGRESS_CLASS_NAME
+        fqdn = f"mcp-hub-{dp_name}.{ENV.TP_AUTO_MCP_HUB_FQDN_DOMAIN}"
         dialog = self.page.get_by_test_id("dp-action-add-resource")
 
         dropdown = dialog.locator(".p-dropdown")
@@ -1191,10 +1238,27 @@ class PageObjectMcpHub(PageObjectGlobal):
             option = self.page.locator(".p-dropdown-item", has_text=controller)
             if Util.check_dom_visibility(self.page, option.first, 1, 3):
                 option.first.click()
-            ColorLogger.info(f"Selected ingress controller (dropdown): {controller}")
+                ColorLogger.info(f"Selected ingress controller (dropdown): {controller}")
+            elif ENV.TP_AUTO_MCP_HUB_INGRESS_CONTROLLER_EXPLICIT:
+                # An explicitly requested controller (TP_AUTO_MCP_HUB_INGRESS_CONTROLLER) must be selectable: otherwise the dialog
+                # keeps its default option and the gateway gets the wrong ingress, silently.
+                Util.exit_error(
+                    f"Ingress controller '{controller}' is not an option of the Add-Resource dialog "
+                    "(TP_AUTO_MCP_HUB_INGRESS_CONTROLLER)",
+                    self.page, "ingress_controller_option.png")
+            else:
+                # The global controller of a recipe whose list the dialog may not know: as before, the dialog keeps its default.
+                ColorLogger.warning(
+                    f"Ingress controller '{controller}' is not an option of the Add-Resource dialog; it keeps its default option")
         elif Util.check_dom_visibility(self.page, self.page.locator("#field-ingressController"), 1, 3):
             self.page.locator("#field-ingressController").fill(controller)
             ColorLogger.info(f"Filled ingress controller: {controller}")
+        elif ENV.TP_AUTO_MCP_HUB_INGRESS_CONTROLLER_EXPLICIT:
+            # Neither control renders: an explicitly requested controller cannot be applied, and the dialog would keep its default.
+            Util.exit_error(
+                f"The Add-Resource dialog has no ingress controller control to set '{controller}' on "
+                "(TP_AUTO_MCP_HUB_INGRESS_CONTROLLER)",
+                self.page, "ingress_controller_field.png")
 
         if Util.check_dom_visibility(self.page, self.page.locator("#field-ingressClassName"), 1, 3):
             self.page.locator("#field-ingressClassName").fill(class_name)
@@ -1206,6 +1270,29 @@ class PageObjectMcpHub(PageObjectGlobal):
         """Fill the Add-Resource dialog fields for a new storage class."""
         if Util.check_dom_visibility(self.page, self.page.locator("#field-storageClassName"), 1, 3):
             self.page.locator("#field-storageClassName").fill(storage_class)
+
+    def _fail_if_verify_step_failed(self):
+        """Exit loud if the Register wizard's Verify step shows its failure banner.
+
+        PCP-25522: on a failed deploy the Verify step renders ``register-verify-error``
+        ('Could not register the gateway') with the Hub's sanitized reason in
+        ``register-verify-error-detail`` (tp-mcp-hub StepVerify.tsx). Instantaneous
+        probe, so it can run on every tick of the Finish poll.
+        """
+        if not self._is_visible_now(self.page.get_by_test_id("register-verify-error").first):
+            return
+        detail = ""
+        try:
+            detail = (self.page.get_by_test_id("register-verify-error-detail").first
+                      .inner_text(timeout=2000) or "").strip().rstrip(".")
+        except Exception:
+            pass
+        Util.exit_error(
+            "MCP Gateway registration failed on the Register wizard's Verify step: "
+            f"{detail or 'no detail shown'}. This is a TP-side failure; check the Hub backend "
+            "logs (ATMOSPHERE-*) and the Data Plane RBAC/Helm state, fix the cause, then re-run "
+            "(the Hub's discovery sync drops the failed deploy row, so a re-run registers afresh).",
+            self.page, "register_verify_failed.png")
 
     def _register_review_and_deploy(self, dp_name):
         """Advance Review -> Verify (firing the deploy POST) and finish.
@@ -1285,24 +1372,36 @@ class PageObjectMcpHub(PageObjectGlobal):
         # "Finish & open gateway") is the older-build fallback.
         finish = self._register_footer_button("Finish", test_id="register-finish")
         if Util.check_dom_visibility(self.page, finish, 2, 30):
+            # PCP-25522: poll Finish-enabled AND the Verify step's failure banner together.
+            # When provisioning fails the wizard shows 'Registration failed.' and Finish
+            # never enables; waiting only on Finish burned 120s and then carried a dead
+            # gateway into add_mcp_server. is_enabled() re-resolves the locator on every
+            # call, so a Verify re-render cannot leave us on a stale handle (PCP-21143).
+            finish_enabled = False
+            for _ in range(120):  # ~2 min at 1s
+                self._fail_if_verify_step_failed()
+                try:
+                    if finish.is_enabled(timeout=1000):
+                        finish_enabled = True
+                        break
+                except Exception:
+                    pass
+                self.page.wait_for_timeout(1000)
             try:
-                # Wait via expect().to_be_enabled — it RE-RESOLVES the locator each
-                # poll, so the Verify step's re-render can't leave us polling a stale
-                # frozen element_handle() that never observes the enabled flip and burns
-                # the whole timeout (PCP-21143 review). Best-effort: a slow/never-terminal
-                # handshake is fine — wait_for_gateway_deployed downstream owns readiness.
-                expect(finish).to_be_enabled(timeout=120000)
+                if not finish_enabled:
+                    raise TimeoutError("still disabled after ~120s")
                 finish.click()
                 self.page.wait_for_timeout(2000)
-            # Broad except is INTENTIONAL (not just the to_be_enabled AssertionError):
-            # this Finish step is cosmetic navigation — the deploy POST already fired and
-            # wait_for_gateway_deployed owns real readiness. After deploy the Verify step
-            # often auto-navigates, so a click/handle error here is benign; narrowing the
-            # catch would abort a SUCCESSFUL deploy on a harmless post-deploy nav (review).
+            # Broad except is INTENTIONAL: this Finish step is cosmetic navigation — the
+            # deploy POST already fired and wait_for_gateway_deployed owns real readiness.
+            # After deploy the Verify step often auto-navigates, so a click/handle error here
+            # is benign; narrowing the catch would abort a SUCCESSFUL deploy on a harmless
+            # post-deploy nav (review). A real failure is caught by the banner check above.
             except Exception as e:
                 ColorLogger.warning(
                     f"'Finish & open gateway' did not become clickable ({e}); the deploy POST "
                     "already submitted — continuing to the deterministic deployed-wait")
+        self._fail_if_verify_step_failed()
 
         if not gateway_id:
             match = re.search(r"/gateways/([^/?#]+)", self.page.url)
@@ -1315,9 +1414,21 @@ class PageObjectMcpHub(PageObjectGlobal):
             ColorLogger.warning("Gateway id not resolved from response/URL; resolving from home list...")
             gateway_id = self._open_gateway_from_home(self._gateway_name(dp_name)) or ""
         if not gateway_id:
-            Util.warning_screenshot("Could not resolve the gateway id after deploy",
-                                    self.page, "deploy_no_gateway_id.png")
-        ColorLogger.success(f"MCP Gateway deploy submitted (gateway id: {gateway_id or 'unknown'})")
+            # PCP-25435: all three fallbacks exhausted. This used to log success with
+            # id 'unknown' and return the empty string, letting a dead-end deploy sail
+            # into add_mcp_server() — which then hung for ~56 minutes on an install
+            # dialog with nothing real to target, no named cause. The deploy POST can
+            # be accepted (202) while the backend's async provisioning fails right
+            # after (observed root cause: a DP Role missing RBAC for the ingress
+            # controller's resource kind, PCP-25469) — this method only watches the
+            # POST, not that result, so fail loud here instead of guessing success.
+            Util.exit_error(
+                "Gateway deploy could not be confirmed: no gateway id from the deploy POST "
+                "response, the post-deploy URL, or the home list. Check the Hub backend logs "
+                "for a cp-api error around this deploy (ATMOSPHERE-* / 'Failed to provision "
+                "chart(s)') before retrying.",
+                self.page, "deploy_no_gateway_id.png")
+        ColorLogger.success(f"MCP Gateway deploy submitted (gateway id: {gateway_id})")
         return gateway_id
 
     # ------------------------------------------------------------------ #
@@ -1359,6 +1470,15 @@ class PageObjectMcpHub(PageObjectGlobal):
         check_dom_visibility. Swallows the raise-on-absent so it honours a bool contract."""
         try:
             return locator.is_visible()
+        except Exception:
+            return False
+
+    @staticmethod
+    def _is_enabled_now(locator):
+        """Instantaneous enabled probe (1s resolve budget). Unresolvable counts as not
+        enabled; used only to CHOOSE a branch, never as the final wait."""
+        try:
+            return locator.is_enabled(timeout=1000) is True
         except Exception:
             return False
 
@@ -1407,7 +1527,8 @@ class PageObjectMcpHub(PageObjectGlobal):
         catalog_name = self.MCP_SERVER_CATALOG.get(name, name)
 
         self.goto_gateway(gateway_id, tab="servers")
-        if not Util.check_dom_visibility(self.page, self.page.get_by_test_id("servers-page"), 2, 20):
+        if not Util.check_dom_visibility_or_reload(
+                self.page, lambda: self.page.get_by_test_id("servers-page"), 2, 20):
             Util.exit_error("MCP Servers tab did not load", self.page, "servers_page.png")
 
         registry_btn = self._servers_registry_button()
@@ -1489,6 +1610,16 @@ class PageObjectMcpHub(PageObjectGlobal):
         # 'Select Gateway' step with the gateway pre-filled. Either way, just advance.
         if Util.check_dom_visibility(self.page, self.page.get_by_test_id("install-preselected-dp"), 1, 3):
             ColorLogger.info("Target Data Plane pre-selected (chip)")
+        # PCP-25522: Next on this step enables only once a gateway is selected. With no
+        # deployable gateway the step renders 'No data planes configured.' (InstallDialog.tsx,
+        # no test-id) and Next can never enable — say so instead of polling a dead button.
+        if self._is_visible_now(self._install_dialog().get_by_text("No data planes configured").first):
+            Util.exit_error(
+                "Add-server wizard has no gateway to select ('No data planes configured.'), so "
+                "'Next' can never enable. Either the gateway is not deployed/healthy or the "
+                "wizard's gateway list failed to load — check the gateway status on the MCP Hub "
+                "home and the Hub backend logs.",
+                self.page, "install_no_gateway.png")
         self._install_click_next()
 
         # Step 2: Configure Credentials (only for servers with install variables).
@@ -1651,6 +1782,46 @@ class PageObjectMcpHub(PageObjectGlobal):
             return by_role
         return by_test_id
 
+    def _retry_diff_when_gateway_unreachable(self, gateway_id=None, *, dp_name=None, settle_seconds=30):
+        """Recover the Preview-diff dialog when the diff could not load (PCP-25522).
+
+        Since tp-mcp-hub PCP-25205 (commit 88c90532, 2026-10-05 — the same commit that
+        added the ``dp-action-diff-error`` test-id) the dialog's 'Push to Gateway' is
+        ``disabled={diffLoading || diffError}``, and the diff is read from the gateway,
+        so a gateway whose pod is not serving yet (e.g. still pulling its image) shows
+        ``dp-action-diff-error`` with Push disabled. Only that exact state takes the
+        detour: if Push is still enabled (older builds never disable it), keep the
+        documented push-first ordering. Otherwise wait for the gateway to come online
+        via the Hub health-check API, press the dialog's own Retry, and require Push to
+        enable before returning. Returns the (possibly re-resolved) gateway id.
+
+        The branch decision waits (up to ``settle_seconds``) for the diff to SETTLE —
+        Push enabled (loaded / in sync) or the error shown — because a diff request to
+        an unreachable gateway can take longer to fail than the caller's diff-total
+        wait; an instantaneous probe would then skip the detour and click a Push that
+        is still disabled.
+        """
+        error = self.page.get_by_test_id("dp-action-diff-error").first
+        push = self._diff_confirm_push()  # lazy locator: every probe re-queries the DOM
+        for _ in range(settle_seconds):
+            if self._is_enabled_now(push) or self._is_visible_now(error):
+                break
+            self.page.wait_for_timeout(1000)
+        if not self._is_visible_now(error):
+            return gateway_id
+        if self._is_enabled_now(push):
+            return gateway_id
+        ColorLogger.info("Preview diff could not load and Push is disabled (gateway not reachable "
+                         "yet); waiting for the gateway to come online, then retrying the diff...")
+        gateway_id = self._wait_for_gateway_online(gateway_id, dp_name=dp_name) or gateway_id
+        self.page.get_by_test_id("dp-action-diff-error-retry").first.click()
+        if not Util.check_dom_enabled(self.page, push, 2, 60):
+            Util.exit_error(
+                "Preview diff still does not load after the gateway reported online, so "
+                "'Push to Gateway' stays disabled. Report to the MCP Hub team.",
+                self.page, "diff_load_failed.png")
+        return gateway_id
+
     def push_to_gateway(self, gateway_id=None, min_tools=1, *, dp_name=None):
         """Push configuration to the MCP Gateway and wait for sync + tool discovery.
 
@@ -1661,7 +1832,9 @@ class PageObjectMcpHub(PageObjectGlobal):
         the first push — pushing is what syncs the config and brings the gateway
         online and triggers tool discovery. So this only ensures the gateway is
         deployed (not online) before pushing; waiting for online here would
-        deadlock.
+        deadlock. Exception (PCP-25522): Hub builds with PCP-25205 disable Push while
+        the preview diff cannot load from an unreachable gateway; that state is
+        detected in the dialog and waited out by _retry_diff_when_gateway_unreachable.
 
         Returns:
             int: Number of tools discovered after sync (>= min_tools). HARD-fails via the
@@ -1690,6 +1863,7 @@ class PageObjectMcpHub(PageObjectGlobal):
             # ready; absent on the no-changes "Everything is in sync" path, so the
             # boolean is intentionally not asserted).
             Util.check_dom_visibility(self.page, self.page.get_by_test_id("dp-action-diff-total"), 1, 10)
+            gateway_id = self._retry_diff_when_gateway_unreachable(gateway_id, dp_name=dp_name)
             # The Fresco diff-confirm button dropped its 'dp-action-diff-push' testid
             # (PCP-20368); select it by dialog-scoped role+name and re-guard like the
             # gateway-detail push (a bare .click() would silent-timeout on a future

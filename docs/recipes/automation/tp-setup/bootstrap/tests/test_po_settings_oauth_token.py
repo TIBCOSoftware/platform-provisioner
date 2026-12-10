@@ -39,6 +39,7 @@ import json
 import re
 from unittest.mock import MagicMock, patch
 
+from utils.env import ENV
 from page_object.po_settings import PageObjectSettings
 
 TOKEN_NAME = "auto-token"
@@ -184,6 +185,14 @@ def test_wait_delegates_to_check_dom_visibility_with_combined_first_locator():
 # "********" as well as empty.
 
 
+def _legacy_result_dialog():
+    """A result dialog without the Fresco .generated-token-access-token span, so the
+    token is read from the pre-Fresco .form-field .value path these tests drive."""
+    d = MagicMock()
+    d.locator.return_value.count.return_value = 0
+    return d
+
+
 def _drive_set_oauth_token(revealed_value, hide_visible=True):
     """Run set_oauth_token() with every external mocked, controlling the revealed
     .value text and whether #hide-token-btn appeared. Returns (po, util_mock, calls)
@@ -199,13 +208,14 @@ def _drive_set_oauth_token(revealed_value, hide_visible=True):
          patch.object(po, "_token_row_locator", return_value=_loc(visible=False)), \
          patch.object(po, "delete_oauth_token"), \
          patch.object(po, "_wait_for_generate_result", return_value=("success", None)), \
-         patch.object(po, "_result_dialog_locator", return_value=MagicMock()), \
+         patch.object(po, "_result_dialog_locator", return_value=_legacy_result_dialog()), \
+         patch.object(po, "_select_token_duration_unit"), \
          patch.object(po, "print_oauth_token_info"), \
          patch.object(po, "is_created_oauth_token", return_value=True):
         util.check_dom_visibility.return_value = hide_visible
         report.set.side_effect = lambda *a, **k: calls["report"].append(a)
         helper.get_command_output.side_effect = lambda *a, **k: calls["cmds"].append(a[0] if a else "")
-        po.set_oauth_token()
+        calls["result"] = po.set_oauth_token()
     return po, util, calls
 
 
@@ -215,6 +225,8 @@ def test_masked_token_is_rejected_and_not_stored():
     po, util, calls = _drive_set_oauth_token("********", hide_visible=False)
     assert (".ENV.REPORT_OAUTH_TOKEN", False) in calls["report"]
     assert (".ENV.REPORT_OAUTH_TOKEN", True) not in calls["report"]
+    # PCP-28572: the failure is returned, so page_setting.py fails the run and the task retries.
+    assert calls["result"] is False
     assert not any("create secret" in c for c in calls["cmds"]), \
         f"masked '********' must never be stored; cmds={calls['cmds']}"
     # it warned about the failed reveal
@@ -234,6 +246,7 @@ def test_real_token_is_stored_with_actual_value():
     real = "CIC~SYNTHETIC-fake-token-for-tests-only"  # not a real credential
     po, util, calls = _drive_set_oauth_token(real, hide_visible=True)
     assert (".ENV.REPORT_OAUTH_TOKEN", True) in calls["report"]
+    assert calls["result"] is True
     create = [c for c in calls["cmds"] if "create secret generic" in c]
     assert create, "expected a kubectl create secret command for the real token"
     assert real in create[0]
@@ -281,3 +294,269 @@ def test_get_oauth_token_returns_real_value():
         result = po.get_oauth_token()
     assert result == "CIC~real-token-abc"
     assert not dele.called
+
+
+# ---------------------------------------------------------------------------
+# PCP-25634 follow-up: the CP OAuth bearer token must never reach a log.
+#
+# Four sites leaked the same token, and each of these tests fails if one comes
+# back. They assert the ABSENCE of the value, which is only meaningful because
+# each one also asserts a positive: that the call happened at all, with the
+# right secret name. A test that merely ran the code and found no token would
+# pass just as well on a code path that never executed.
+# ---------------------------------------------------------------------------
+
+def test_print_oauth_token_info_never_prints_the_value(capsys):
+    """Site 1: print_oauth_token_info() printed the token in cleartext."""
+    secret = "tok-SHOULD-NEVER-APPEAR-abc123"
+    PageObjectSettings.print_oauth_token_info(secret)
+    out = capsys.readouterr().out
+    assert secret not in out, f"the token value was printed: {out!r}"
+    # positive control: the function DID produce its output, so the absence above
+    # is a real redaction rather than a function that printed nothing at all.
+    assert "***" in out
+    assert ENV.TP_AUTO_TOKEN_NAME in out
+
+
+def test_print_oauth_token_info_distinguishes_empty_from_present(capsys):
+    """The one thing this output was ever used for must still work."""
+    PageObjectSettings.print_oauth_token_info("")
+    assert "<empty>" in capsys.readouterr().out
+    PageObjectSettings.print_oauth_token_info("something")
+    assert "***" in capsys.readouterr().out
+
+
+def test_create_secret_command_does_not_carry_a_bare_token():
+    """Sites 2-4: the kubectl command is built with shlex.quote, is not printed
+    (no is_print_cmd), and does not reprint on stderr (is_print_error=False)."""
+    secret = "tok-SHOULD-NEVER-APPEAR-xyz789"
+    po = _make_po()
+    seen = []
+    po.page.locator.return_value.locator.return_value.text_content.return_value = secret
+    with patch("page_object.po_settings.Util") as util, \
+         patch("page_object.po_settings.Helper") as helper, \
+         patch("page_object.po_settings.ReportYaml"), \
+         patch.object(po, "_token_row_locator", return_value=_loc(visible=False)), \
+         patch.object(po, "delete_oauth_token"), \
+         patch.object(po, "_wait_for_generate_result", return_value=("success", None)), \
+         patch.object(po, "_result_dialog_locator", return_value=_legacy_result_dialog()), \
+         patch.object(po, "_select_token_duration_unit"), \
+         patch.object(po, "print_oauth_token_info"), \
+         patch.object(po, "is_created_oauth_token", return_value=True):
+        util.check_dom_visibility.return_value = True
+        helper.get_command_output.side_effect = lambda *a, **k: seen.append((a, k))
+        po.set_oauth_token()
+
+    create = [(a, k) for a, k in seen if "create secret generic" in (a[0] if a else "")]
+    # positive control: the secret really is created, so the assertions below are
+    # about a command that ran, not about a code path that was skipped.
+    assert len(create) == 1, f"expected one create-secret call, got {[a for a, _ in seen]}"
+    args, kwargs = create[0]
+    cmd = args[0]
+
+    # shlex.quote wraps a token containing no metacharacters in nothing, so assert
+    # on the structure rather than on quotes: the bare value must not sit inside
+    # the escaped double quotes the old code used.
+    assert f'--from-literal="{ENV.TP_AUTO_TOKEN_NAME}={secret}"' not in cmd
+    assert ENV.TP_AUTO_TOKEN_NAME in cmd and ENV.TP_AUTO_TOKEN_NAMESPACE in cmd
+
+    # is_print_cmd must NOT be passed as a positional True (the old second arg),
+    # and must not be set by keyword either -- helper.py:157 prints the command.
+    assert len(args) == 1, f"is_print_cmd passed positionally: {args!r}"
+    assert kwargs.get("is_print_cmd") in (None, False)
+    # is_print_error defaults to True and reprints the command on ANY stderr.
+    assert kwargs.get("is_print_error") is False, \
+        "is_print_error must be explicitly False or helper.py:167 reprints the token on stderr"
+
+
+# --- Fresco token page (web-server 1.23+) ------------------------------------------
+#
+# From 1.23 the Generate OAuth Token dialog renders <tibco-select name="selectedPeriod">
+# (no #cp-select-period-dropdown) whose options open in a page-level overlay, and the
+# result dialog shows the token in span.generated-token-access-token. Up to 1.22 the
+# legacy ids are used. Both must keep working.
+
+
+class _Select:
+    """A tibco-select whose label becomes `after` once an option is chosen."""
+
+    def __init__(self, before, after):
+        self.text = before
+        self.after = after
+        self.mock = MagicMock()
+        self.mock.inner_text.side_effect = lambda: self.text
+
+    def choose(self, *a, **k):
+        self.text = self.after
+
+
+def _unit_dialog(legacy_count, select_mock, generate_enabled=True, generate_count=1):
+    dialog = MagicMock()
+    legacy = MagicMock()
+    legacy.count.return_value = legacy_count
+    generate = MagicMock()
+    generate.count.return_value = generate_count
+    generate.is_enabled.return_value = generate_enabled
+
+    def locator(sel, *a, **k):
+        if sel == "#cp-select-period-dropdown":
+            return legacy
+        if sel == 'tibco-select[name="selectedPeriod"]':
+            return select_mock
+        if sel.startswith("#generate-oauth2-token-btn"):
+            g = MagicMock()
+            g.first = generate
+            return g
+        return MagicMock()
+
+    dialog.locator.side_effect = locator
+    return dialog, legacy, generate
+
+
+def test_unit_select_uses_legacy_dropdown_when_present():
+    po = _make_po()
+    sel = _Select("Days", "Days")
+    dialog, legacy, _ = _unit_dialog(1, sel.mock)
+    po._select_token_duration_unit(dialog, "Days")
+    legacy.click.assert_called_once()
+    sel.mock.click.assert_not_called()
+    po.page.get_by_role.assert_not_called()
+
+
+def test_unit_select_fresco_already_selected_returns_early():
+    po = _make_po()
+    sel = _Select("Days", "Days")
+    dialog, _, _ = _unit_dialog(0, sel.mock)
+    po._select_token_duration_unit(dialog, "Days")
+    sel.mock.click.assert_not_called()
+    po.page.get_by_role.assert_not_called()
+
+
+def test_unit_select_fresco_clicks_overlay_option():
+    po = _make_po()
+    sel = _Select("Hours", "Days")
+    option = po.page.get_by_role.return_value.first
+    option.click.side_effect = sel.choose
+    dialog, _, _ = _unit_dialog(0, sel.mock)
+    po._select_token_duration_unit(dialog, "Days")
+    po.page.get_by_role.assert_called_once_with("option", name="Days", exact=True)
+    option.click.assert_called_once()
+    option.dispatch_event.assert_not_called()
+    po.page.keyboard.press.assert_not_called()
+
+
+def test_unit_select_fresco_intercepted_click_dispatches_event():
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+    po = _make_po()
+    sel = _Select("Hours", "Days")
+    option = po.page.get_by_role.return_value.first
+    option.click.side_effect = PlaywrightTimeoutError("intercepts pointer events")
+    option.dispatch_event.side_effect = sel.choose
+    dialog, _, _ = _unit_dialog(0, sel.mock)
+    po._select_token_duration_unit(dialog, "Days")
+    option.dispatch_event.assert_called_once_with("click")
+    po.page.keyboard.press.assert_not_called()
+
+
+def test_unit_select_fresco_non_playwright_error_is_not_swallowed():
+    po = _make_po()
+    sel = _Select("Hours", "Days")
+    option = po.page.get_by_role.return_value.first
+    option.click.side_effect = ValueError("bug")
+    dialog, _, _ = _unit_dialog(0, sel.mock)
+    try:
+        po._select_token_duration_unit(dialog, "Days")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a non-Playwright error must propagate")
+    option.dispatch_event.assert_not_called()
+
+
+def test_unit_select_fresco_falls_back_to_keyboard():
+    po = _make_po()
+    sel = _Select("Hours", "Days")
+    po.page.keyboard.type.side_effect = sel.choose  # only the keyboard path sets it
+    dialog, _, _ = _unit_dialog(0, sel.mock)
+    po._select_token_duration_unit(dialog, "Days")
+    sel.mock.focus.assert_called_once()
+    po.page.keyboard.type.assert_called_once_with("Days")
+
+
+def test_unit_select_fresco_raises_when_label_never_matches():
+    po = _make_po()
+    sel = _Select("Hours", "Hours")
+    dialog, _, _ = _unit_dialog(0, sel.mock)
+    try:
+        po._select_token_duration_unit(dialog, "Days")
+    except RuntimeError as e:
+        assert "expected 'Days'" in str(e)
+    else:
+        raise AssertionError("expected RuntimeError")
+
+
+def test_unit_select_fresco_generate_disabled_reselects_then_raises():
+    po = _make_po()
+    sel = _Select("Hours", "Days")
+    po.page.get_by_role.return_value.first.click.side_effect = sel.choose
+    dialog, _, _ = _unit_dialog(0, sel.mock, generate_enabled=False)
+    try:
+        po._select_token_duration_unit(dialog, "Days")
+    except RuntimeError as e:
+        assert "Generate stays disabled" in str(e)
+    else:
+        raise AssertionError("expected RuntimeError")
+    po.page.keyboard.type.assert_called_once_with("Days")
+
+
+def test_unit_select_fresco_generate_enabled_after_reselect_passes():
+    po = _make_po()
+    sel = _Select("Hours", "Days")
+    po.page.get_by_role.return_value.first.click.side_effect = sel.choose
+    dialog, _, generate = _unit_dialog(0, sel.mock)
+    generate.is_enabled.side_effect = [False, True]
+    po._select_token_duration_unit(dialog, "Days")
+    po.page.keyboard.type.assert_called_once_with("Days")
+
+
+def _drive_with_result_dialog(result_dialog, legacy_text=None):
+    po = _make_po()
+    seen = []
+    if legacy_text is not None:
+        po.page.locator.return_value.locator.return_value.text_content.return_value = legacy_text
+    with patch("page_object.po_settings.Util") as util, \
+         patch("page_object.po_settings.Helper") as helper, \
+         patch("page_object.po_settings.ReportYaml"), \
+         patch.object(po, "_token_row_locator", return_value=_loc(visible=False)), \
+         patch.object(po, "delete_oauth_token"), \
+         patch.object(po, "_wait_for_generate_result", return_value=("success", None)), \
+         patch.object(po, "_result_dialog_locator", return_value=result_dialog), \
+         patch.object(po, "_select_token_duration_unit"), \
+         patch.object(po, "print_oauth_token_info"), \
+         patch.object(po, "is_created_oauth_token", return_value=True):
+        util.check_dom_visibility.return_value = True
+        helper.get_command_output.side_effect = lambda *a, **k: seen.append(a[0] if a else "")
+        po.set_oauth_token()
+    return po, [c for c in seen if "create secret generic" in c]
+
+
+def test_fresco_token_is_read_from_generated_token_span():
+    secret = "tok-fresco-abc123"
+    dialog = MagicMock()
+    span = MagicMock()
+    span.count.return_value = 1
+    span.first.text_content.return_value = f"  {secret}\n"
+
+    def locator(sel, *a, **k):
+        return span if sel == ".generated-token-access-token" else MagicMock()
+
+    dialog.locator.side_effect = locator
+    po, create = _drive_with_result_dialog(dialog, legacy_text="tok-WRONG-legacy-path")
+    assert len(create) == 1 and secret in create[0]
+    assert "tok-WRONG-legacy-path" not in create[0]
+
+
+def test_legacy_token_is_read_from_form_field_value():
+    secret = "tok-legacy-xyz789"
+    po, create = _drive_with_result_dialog(_legacy_result_dialog(), legacy_text=secret)
+    assert len(create) == 1 and secret in create[0]

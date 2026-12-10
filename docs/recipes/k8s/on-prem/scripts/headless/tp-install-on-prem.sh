@@ -21,14 +21,23 @@
 # Globals:
 #   TP_TOP_DOMAIN: the top domain (default: tp.localhost)
 #   TP_K8S_CLUSTER_TYPE_CODE: the k8s cluster type code. 1 for k3s, 2 for OpenShift, 3 for Docker Desktop (default), 4 for miniKube, 5 for kind, 6 for MicroK8s
-#   TP_K8S_INGRESS_TYPE_CODE: the ingress type code. 1=nginx, 2=traefik (default), 3=nginx gateway fabric, 4=haproxy, 5=istio gateway, 6=traefik gateway, 7=netscaler cpx gateway
+#   TP_K8S_INGRESS_TYPE_CODE: the ingress type code. 1=nginx, 2=traefik (default), 3=nginx gateway fabric, 4=haproxy, 5=istio gateway, 6=traefik gateway, 7=netscaler cpx gateway, 8=openshift router (OpenShift only: CP on traefik as in 2; Data Plane routes and the MCP Hub gateway on the OpenShift router; needs GUI_TP_AUTO_USE_CLI=true, the default here; OPENSHIFT_APPS_DOMAIN, default apps-crc.testing)
 #   TP_AUTOMATION_SCRIPT_OPTIONS: the automation script options. see: https://github.com/TIBCOSoftware/platform-provisioner/blob/main/docs/recipes/automation/on-prem/run.sh
 #   GUI_TP_LICENSE_FILE_PATH: the path to the .bin license file for file-based activation
 #   GUI_TP_TLS_CERT: (optional) the SSL Certificate in base64. If empty, a self-signed cert will be generated
 #   GUI_TP_TLS_KEY: (optional) the SSL key in base64. If empty, a self-signed cert will be generated
 #   GUI_TP_ENABLE_HYBRID_CONNECTIVITY: true to enable hybrid connectivity (use tibtunnel) for DP. Default is false, this is a new feature 1.15+. 
+#   GITHUB_TOKEN: token for the private chart repo. Setting it switches the chart repo to
+#     TP_PRIVATE_REPO below. Required for the oracle DB engine, whose subchart is not public.
+#   TP_PRIVATE_REPO: private helm chart repo URL (default: https://csgprdusw2reposaas.jfrog.io/artifactory/api/helm/tibco-platform-helm-dev-github)
+#   TP_PRIVATE_REPO_HOST: private repo host for the DP chart repo (default: https://csgprdusw2reposaas.jfrog.io)
+#   TP_PRIVATE_REPO_PATH: private repo path for the DP chart repo (default: artifactory/api/helm/tibco-platform-helm-dev-github)
 #   GUI_TP_DB_ENGINE: the database engine to install and to point the CP at: postgres (default) or oracle
 #   GUI_TP_ORACLE_PASSWORD: (oracle engine only) password for the Oracle DB; the CP is pointed at the same value
+#   GUI_TP_ORACLE_VERSION: (oracle engine only) the Oracle DB version: 19c (default) or 23ai; the CP is pointed at the same value
+#   GUI_TP_JDBC_DRIVER_IMAGE_NAME: (oracle engine) the JDBC driver image tibco-cp-base loads, with GUI_TP_JDBC_DRIVER_IMAGE_TAG. No default
+#   GUI_TP_JDBC_DRIVER_IMAGE_TAG: (oracle engine) the JDBC driver image tag. No default
+#   GUI_TP_JDBC_DRIVER_PVC_CLAIM: (oracle engine) a PVC holding the JDBC driver; takes precedence over the image. No default
 #   GUI_TP_AUTO_USE_CLI: the flag to use CLI mode for DP operations. default is true
 #   GUI_TP_AUTO_ENABLE_BWCE: the flag to enable BWCE. default follows GUI_TP_AUTO_ENABLE_DP
 #   GUI_TP_AUTO_ACTIVE_USER: activate user automatically. default is true
@@ -133,6 +142,35 @@ function convert-license-file-to-base64() {
   fi
 }
 
+#######################################
+# Write the JDBC driver for tibco-cp-base into the CP recipe. Like the DB engine it has to be
+# WRITTEN: common::export_variables exports the recipe's own guiEnv unconditionally, so an
+# exported GUI_CP_JDBC_DRIVER_* alone is a silent no-op. adjust-recipe.sh carries a
+# byte-identical copy (a unit test enforces it); change both together. Both run on the same
+# recipe (install-tp runs adjust-recipe.sh, then customize-tp), and the second write changes
+# nothing.
+# Globals:
+#   GUI_TP_JDBC_DRIVER_IMAGE_NAME, GUI_TP_JDBC_DRIVER_IMAGE_TAG, GUI_TP_JDBC_DRIVER_PVC_CLAIM
+# Arguments:
+#   1 - the CP recipe file (02-tp-cp-on-prem.yaml)
+#######################################
+function _set_cp_jdbc_driver() {
+  local _recipe="${1}" _suffix _source
+  [[ -f "${_recipe}" ]] || return 0
+  # Override-only: an input is written when it is set AND non-empty, and nothing else is
+  # touched. A run that names no driver leaves the recipe exactly as generated, which also
+  # makes it harmless when this script (fetched from raw main) is run against recipes from
+  # an older published chart that has no GUI_CP_JDBC_DRIVER_* keys at all.
+  for _suffix in IMAGE_NAME IMAGE_TAG PVC_CLAIM; do
+    _source="GUI_TP_JDBC_DRIVER_${_suffix}"
+    if [[ -n "${!_source:-}" ]]; then
+      # strenv, not env: a tag such as 23.5 must stay a string, not become a float.
+      _JDBC_KEY="GUI_CP_JDBC_DRIVER_${_suffix}" _JDBC_VALUE="${!_source}" \
+        yq eval -i '(.meta.guiEnv[strenv(_JDBC_KEY)] = strenv(_JDBC_VALUE))' "${_recipe}" || return 1
+    fi
+  done
+}
+
 function customize-tp() {
   echo "Customize TP..."
   export TP_TOP_DOMAIN=${TP_TOP_DOMAIN:-"tp.localhost"}
@@ -195,6 +233,28 @@ function customize-tp() {
   # The Oracle pod and the CP's Oracle connection must share one password, or the CP cannot
   # authenticate. Both recipe defaults are "oracle"; bridge it so overriding one overrides both.
   export GUI_TP_ORACLE_PASSWORD=${GUI_TP_ORACLE_PASSWORD:-"oracle"}
+  # Same reasoning for the version: it selects the image AND the SID/PDB names the database
+  # boots with, and the CP connects to the PDB by name, so both recipes get the same value.
+  export GUI_TP_ORACLE_VERSION=${GUI_TP_ORACLE_VERSION:-"19c"}
+  # The default above is unconditional because yq env() aborts on an unset variable, but
+  # only an oracle run consumes the value, so only an oracle run may reject it. Validating
+  # it on a postgres run would fail an install over a setting that install never reads.
+  if [[ "${GUI_TP_DB_ENGINE}" == "oracle" ]]; then
+    case "${GUI_TP_ORACLE_VERSION}" in
+      19c|23ai) ;;
+      *)
+        echo "ERROR: GUI_TP_ORACLE_VERSION must be 19c or 23ai, got: ${GUI_TP_ORACLE_VERSION}"
+        exit 1
+        ;;
+    esac
+  fi
+  # Private chart repo. yq env() ABORTS on an unset variable, and these three were
+  # referenced but never assigned anywhere, so setting only GITHUB_TOKEN -- the
+  # documented way to use a private repo -- failed outright. Defaulted here at function
+  # scope because both the 01 and 02 recipe blocks read them.
+  export TP_PRIVATE_REPO_HOST=${TP_PRIVATE_REPO_HOST:-"https://csgprdusw2reposaas.jfrog.io"}
+  export TP_PRIVATE_REPO_PATH=${TP_PRIVATE_REPO_PATH:-"artifactory/api/helm/tibco-platform-helm-dev-github"}
+  export TP_PRIVATE_REPO=${TP_PRIVATE_REPO:-"${TP_PRIVATE_REPO_HOST}/${TP_PRIVATE_REPO_PATH}"}
   # GUI_TP_INSTALL_ORACLE was replaced by GUI_TP_DB_ENGINE. Refuse it rather than
   # silently ignoring it and installing no Oracle.
   case "${GUI_TP_INSTALL_ORACLE:-}" in
@@ -220,6 +280,7 @@ function customize-tp() {
     # the database engine to install; the CP recipe below is pointed at the same one
     yq eval -i '(.meta.guiEnv.GUI_TP_DB_ENGINE = env(GUI_TP_DB_ENGINE))' "$_recipe_file_name"
     yq eval -i '(.meta.guiEnv.GUI_TP_ORACLE_PASSWORD = strenv(GUI_TP_ORACLE_PASSWORD))' "$_recipe_file_name"
+    yq eval -i '(.meta.guiEnv.GUI_TP_ORACLE_VERSION = strenv(GUI_TP_ORACLE_VERSION))' "$_recipe_file_name"
     # for pulling images from for on-premises-third-party
     yq eval -i '(.meta.guiEnv.GUI_TP_CONTAINER_REGISTRY_URL = env(GUI_CP_CONTAINER_REGISTRY))' "$_recipe_file_name"
     yq eval -i '(.meta.guiEnv.GUI_TP_CONTAINER_REGISTRY_REPOSITORY = env(GUI_CP_CONTAINER_REGISTRY_REPOSITORY))' "$_recipe_file_name"
@@ -252,6 +313,10 @@ function customize-tp() {
     yq eval -i '(.meta.guiEnv.GUI_CP_DB_ENGINE = env(GUI_TP_DB_ENGINE))' "$_recipe_file_name"
     # and at the same Oracle credential the infra recipe created the pod with
     yq eval -i '(.meta.guiEnv.GUI_CP_ORACLE_DB_PASSWORD = strenv(GUI_TP_ORACLE_PASSWORD))' "$_recipe_file_name"
+    # and at the same Oracle version, which decides the PDB name it connects to
+    yq eval -i '(.meta.guiEnv.GUI_CP_ORACLE_VERSION = strenv(GUI_TP_ORACLE_VERSION))' "$_recipe_file_name"
+    # and the JDBC driver tibco-cp-base loads for it; only the inputs actually set are written
+    _set_cp_jdbc_driver "$_recipe_file_name" || exit 1
 
     # PCP-19763: keep CP admin-init mode in lock-step with the DP automation login mode.
     # enable_api_based_initialization (this recipe) MUST equal GUI_TP_AUTO_USE_CLI (05-tp-auto-deploy-dp.yaml),
@@ -490,7 +555,7 @@ function install-tp() {
   export TP_K8S_CLUSTER_TYPE_CODE=${TP_K8S_CLUSTER_TYPE_CODE:-""} # 1 for k3s, 2 for OpenShift, 3 for Docker Desktop
   ./adjust-recipe.sh ${TP_K8S_CLUSTER_TYPE_CODE} || exit $?
 
-  export TP_K8S_INGRESS_TYPE_CODE=${TP_K8S_INGRESS_TYPE_CODE:-"2"} # 1=nginx, 2=traefik, 3=nginx-gw-fabric, 4=haproxy, 5=istio-gw, 6=traefik-gw, 7=netscaler-gw
+  export TP_K8S_INGRESS_TYPE_CODE=${TP_K8S_INGRESS_TYPE_CODE:-"2"} # 1=nginx, 2=traefik, 3=nginx-gw-fabric, 4=haproxy, 5=istio-gw, 6=traefik-gw, 7=netscaler-gw, 8=openshift-router
   ./adjust-ingress.sh ${TP_K8S_INGRESS_TYPE_CODE} || exit $?
 
   echo "Update recipe tokens..."

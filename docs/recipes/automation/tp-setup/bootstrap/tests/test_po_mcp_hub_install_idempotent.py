@@ -28,6 +28,8 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from page_object.po_mcp_hub import PageObjectMcpHub
 
 CATALOG_NAME = "TIBCO® Control Plane MCP Server"
@@ -231,6 +233,7 @@ def test_install_wizard_confirm_prefers_install_submit_test_id():
     scoped). cdv: preselected T, creds F (skip), review T, install-submit test-id T, visible T."""
     po = _make_po()
     dialog = MagicMock()
+    dialog.get_by_text.return_value.first.is_visible.return_value = False  # a gateway is listed
     with patch.object(PageObjectMcpHub, "_install_dialog", return_value=dialog), \
          patch.object(PageObjectMcpHub, "_install_click_next"), \
          patch.object(PageObjectMcpHub, "_install_finish"), \
@@ -250,6 +253,7 @@ def test_install_wizard_confirm_falls_back_to_role_name():
     install-submit test-id F (-> role), visible T."""
     po = _make_po()
     dialog = MagicMock()
+    dialog.get_by_text.return_value.first.is_visible.return_value = False  # a gateway is listed
     with patch.object(PageObjectMcpHub, "_install_dialog", return_value=dialog), \
          patch.object(PageObjectMcpHub, "_install_click_next"), \
          patch.object(PageObjectMcpHub, "_install_finish"), \
@@ -263,6 +267,25 @@ def test_install_wizard_confirm_falls_back_to_role_name():
     assert name_arg.search("Add to 2 DPs")       # 1.20.0
     assert name_arg.search("Install on 1 DP")    # legacy
     dialog.get_by_role.return_value.first.click.assert_called_once()
+
+
+def test_install_wizard_fails_loud_when_no_gateway_to_select():
+    """PCP-25522: on mcp-hub 1.22.0-alpha.79 the Add-server wizard's 'Select Gateway' step
+    showed 'No data planes configured.' (the gateway had failed to provision), so Next could
+    never enable and the old code polled it until a 30s click timeout. Fail loud with the
+    cause instead, before clicking Next."""
+    po = _make_po()
+    dialog = MagicMock()
+    dialog.get_by_text.return_value.first.is_visible.return_value = True
+    with patch.object(PageObjectMcpHub, "_install_dialog", return_value=dialog), \
+         patch.object(PageObjectMcpHub, "_install_click_next") as click_next, \
+         patch("page_object.po_mcp_hub.Util.check_dom_visibility", return_value=False), \
+         patch("page_object.po_mcp_hub.Util.exit_error", side_effect=SystemExit(1)) as exit_error:
+        with pytest.raises(SystemExit):
+            po._install_wizard(token="")
+    dialog.get_by_text.assert_any_call("No data planes configured")
+    assert "No data planes configured" in exit_error.call_args[0][0]
+    click_next.assert_not_called()
 
 
 def test_install_finish_prefers_done_test_id():

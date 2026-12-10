@@ -41,18 +41,19 @@ meta:
     GUI_CP_PROXY_NO_PROXY: ""
 
     # CP version see: https://docs.tibco.com/pub/platform-cp/latest/doc/html/Default.htm#Installation/helm-chart-version-matrix.htm
-    GUI_CP_PLATFORM_TIBCO_CP_BASE_VERSION: 1.20.0
-    GUI_CP_PLATFORM_INTEGRATION_BW_VERSION: 1.20.0
-    GUI_CP_PLATFORM_INTEGRATION_FLOGO_VERSION: 1.20.0
+    GUI_CP_PLATFORM_TIBCO_CP_BASE_VERSION: 1.22.0
+    GUI_CP_PLATFORM_INTEGRATION_BW_VERSION: 1.22.0
+    GUI_CP_PLATFORM_INTEGRATION_FLOGO_VERSION: 1.22.0
     GUI_CP_PLATFORM_INTEGRATION_SB_VERSION: 1.16.0
     GUI_CP_PLATFORM_INTEGRATION_BC_VERSION: "~1.19.0-0"
-    GUI_CP_PLATFORM_TIBCOHUB_VERSION: 1.20.0
-    GUI_CP_PLATFORM_MESSAGING_VERSION: 1.19.23
-    GUI_CP_PLATFORM_HAWK_VERSION: 1.20.8
-    GUI_CP_PLATFORM_EVENTPROCESSING_VERSION: 1.17.0
+    GUI_CP_PLATFORM_TIBCOHUB_VERSION: 1.22.0
+    GUI_CP_PLATFORM_MESSAGING_VERSION: 1.22.14
+    GUI_CP_PLATFORM_HAWK_VERSION: 1.22.14
+    GUI_CP_PLATFORM_EVENTPROCESSING_VERSION: 1.22.0
     GUI_CP_PLATFORM_AI_AGENT_VERSION: "~1.16.0-0"
-    GUI_CP_PLATFORM_MCP_HUB_VERSION: "~1.17.0-0"
+    GUI_CP_PLATFORM_MCP_HUB_VERSION: "1.22.0" # exact GA, bumped at each Hub GA; ranges resolve to branch builds, PCP-26423
     GUI_CP_PLATFORM_MFT_VERSION: 1.0.0
+    GUI_CP_PLATFORM_BPM_VERSION: 1.0.0
 
     # CP env
     GUI_CP_INSTANCE_ID: "cp1"
@@ -72,10 +73,54 @@ meta:
     GUI_TP_AI_ENABLE_O11Y_MCP_SERVER: true
     GUI_TP_AI_ENABLE_BW_MCP_SERVER: true
     GUI_TP_AI_ENABLE_FLOGO_MCP_SERVER: true
-    GUI_TP_AI_ENABLE_MCP_HUB: false
     GUI_CP_MCP_HUB_PERSISTENCE: true
-    # CP AI Agent config (renders AI_AGENT_CONFIG on tp-cp-web-server via cpwebserver.aiAgent.enabled)
-    GUI_CP_ENABLE_AI_AGENT_CONFIG: false
+
+    # PCP-24947 - MCP Hub feature gates, wired to mcp-hub-webserver.backend.* below. The set
+    # follows the chart (tibco-cp-mcp-hub 1.23.x): STANDALONE_GATEWAY and CONNECT_GATEWAY are UI
+    # gates; ENGINE_DRIVER_DISPATCH and VS_GATEWAY_TOKENS are RUNTIME gates enforced by the
+    # backend (not published on /config). Every default here MIRRORS THE CHART's own default, so a recipe that sets none of
+    # them renders the Hub Deployment byte-identically to before this block existed.
+    #
+    # OFF MEANS ABSENT, NOT false. The chart emits each var only inside
+    # `{{- if .Values.backend.<key> }}`, so a false/empty value renders NO env var at all.
+    # An acceptance check that asserts these values at deploy time is therefore asserting
+    # `absent == correct` - it passes on a stock deploy that set nothing. Verify at
+    # RUNTIME instead, against the two consumers (see dev/verify-mcp-hub-ui-flags.sh).
+    #
+    # The Hub reads them per call from process.env (backend/src/config-features.ts:
+    # `(process.env.X || '').trim().toLowerCase() === 'true'`), so a change only takes
+    # effect in a pod STARTED AFTER it - checking the Deployment spec is not enough.
+    GUI_CP_MCP_HUB_ENABLE_STANDALONE_GATEWAY: false   # -> MCPHUB_ENABLE_STANDALONE_GATEWAY
+    GUI_CP_MCP_HUB_ENABLE_ENGINE_DRIVER_DISPATCH: false # -> MCPHUB_ENABLE_ENGINE_DRIVER_DISPATCH
+    GUI_CP_MCP_HUB_ENABLE_VS_GATEWAY_TOKENS: false     # -> MCPHUB_ENABLE_VS_GATEWAY_TOKENS
+    GUI_CP_MCP_HUB_ENABLE_CONNECT_GATEWAY: false      # -> MCPHUB_ENABLE_CONNECT_GATEWAY
+
+    # Dial-home, i.e. the "Manual Helm install" deployment card.
+    # ENABLED ALONE DOES NOT SHOW THE CARD. The UI gate is `dialHome.enabled && !!hubUrl`
+    # (tp-mcp-hub react/src/features/gateways/register/hooks/useDialhomeConfig.ts), so a
+    # recipe that sets only ENABLED still renders ONE card, not two - which is exactly the
+    # state that made this combination untestable before. Set HUB_URL too.
+    # The helm command INSIDE the card needs GATEWAY_CHART_REPO + GATEWAY_CHART_VERSION +
+    # AGENT_IMAGE_TAG as well; without them the card renders an operator note instead.
+    # These four are STRINGS: leave them "" to stay hidden. Never set one to the literal
+    # "false" - a non-empty string is truthy in both the chart's `if` and the UI's `!!`,
+    # so "false" SHOWS the card and renders a command pointing at a repo named false.
+    GUI_CP_MCP_HUB_DIALHOME_ENABLED: false            # -> MCPHUB_DIALHOME_ENABLED
+    GUI_CP_MCP_HUB_DIALHOME_HUB_URL: ""               # -> MCPHUB_DIALHOME_HUB_URL (wss://...)
+    GUI_CP_MCP_HUB_DIALHOME_GATEWAY_CHART_REPO: ""    # -> MCPHUB_DIALHOME_GATEWAY_CHART_REPO
+    GUI_CP_MCP_HUB_DIALHOME_GATEWAY_CHART_VERSION: "" # -> MCPHUB_DIALHOME_GATEWAY_CHART_VERSION
+    GUI_CP_MCP_HUB_DIALHOME_AGENT_IMAGE_TAG: ""       # -> MCPHUB_DIALHOME_AGENT_IMAGE_TAG
+    GUI_CP_MCP_HUB_DIALHOME_AGENT_IMAGE_PULL_SECRET: "" # -> MCPHUB_DIALHOME_AGENT_IMAGE_PULL_SECRET
+    # Registry the rendered gateway command pulls from. Empty = the chart falls back to
+    # this CP's own global.tibco.containerRegistry coords, which is right for most installs;
+    # override only on a dev line, where the alpha gateway images live in a different
+    # repository than the gateway chart's own default (see the chart's values.yaml).
+    GUI_CP_MCP_HUB_DIALHOME_CONTAINER_REGISTRY_URL: ""        # -> MCPHUB_DIALHOME_CONTAINER_REGISTRY_URL
+    GUI_CP_MCP_HUB_DIALHOME_CONTAINER_REGISTRY_REPOSITORY: "" # -> MCPHUB_DIALHOME_CONTAINER_REGISTRY_REPOSITORY
+
+    # MCP Hub (cpwebserver.mcpHub.enabled) and AI Agent config (cpwebserver.aiAgent.enabled) on
+    # tp-cp-web-server have no toggle of their own: they follow GUI_CP_INSTALL_PLATFORM_MCP_HUB and
+    # GUI_CP_INSTALL_PLATFORM_AI_AGENT (see TP_AI_ENABLE_MCP_HUB / CP_ENABLE_AI_AGENT_CONFIG below).
 
     # CP AI Agent env
     GUI_TP_AI_MCP_TRANSPORT: "streamable-http"
@@ -129,6 +174,9 @@ meta:
     GUI_CP_AUDITSERVER_USERNAME: "" # optional auditserver username, if using ELK stack
     GUI_CP_AUDITSERVER_PASSWORD: "" # optional auditserver password, if using ELK stack
     GUI_CP_AUDITSERVER_INDEX: "audittrail" # optional auditserver index, default is audittrail
+    GUI_CP_AUDIT_STORE: "elasticsearch" # elasticsearch | quickwit (PCP-26760). quickwit: select it in the o11y pipeline too, which installs cp-config-quickwit
+    GUI_TP_QUICKWIT_NAMESPACE: "quickwit" # namespace of cp-config-quickwit (o11y pipeline)
+    GUI_CP_AUDITSERVER_QUICKWIT_ENDPOINT: "" # optional; default http://quickwit.<GUI_TP_QUICKWIT_NAMESPACE>.svc.cluster.local:7280
 
     # email
     GUI_CP_MAIL_SERVER_TYPE: "" # smtp, ses, sendgrid, graph (empty = no email server; requires adminInitialPassword for admin bootstrap)
@@ -151,6 +199,11 @@ meta:
     GUI_CP_DB_PORT: "5432"
     GUI_CP_DB_USER_NAME: "postgres"
     GUI_CP_DB_PASSWORD: "postgres"
+    # PCP-26244, opt-in: generate the CP DB superuser password in-cluster. Must match the base recipe's
+    # flag of the same name. When true, GUI_CP_DB_PASSWORD is ignored on the postgres engine: the CP
+    # DB credential Secret is pre-created in-cluster from <CP_EXT_NAMESPACE>/postgresql-superuser and
+    # tibco-cp-base reads it instead of a db_password value. Default false keeps today's behaviour.
+    GUI_TP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER: false
     GUI_CP_DB_NAME: "postgres"
     GUI_CP_DB_SECRET_NAME: "provider-cp-database-credentials"
     GUI_CP_DB_SSL_MODE: "disable" # verify-full, disable
@@ -158,28 +211,42 @@ meta:
     GUI_CP_DB_SSL_ROOT_CERT_SECRET_NAME: "db-ssl-root-cert"
     GUI_CP_DB_SSL_ROOT_CERT_FILENAME: "db_ssl_root.cert"
     GUI_CP_DB_DELETE_ON_UNINSTALL: false
+    GUI_CP_RERUN_UPGRADE: false
     GUI_CP_MANAGE_DB_SCHEMA: true
 
     # Oracle engine connection defaults. Only read when GUI_CP_DB_ENGINE is oracle.
     # The service name is a hardcoded literal in the oracledb chart's _helpers.tpl
-    # (oracledb.fullname -> "oracle"); 1521 is service.ports.listener; FREEPDB1 is the PDB
-    # of the Free image (sid is FREE); system is its admin account.
+    # (oracledb.fullname -> "oracle"); 1521 is service.ports.listener; the PDB follows the
+    # Oracle version selected in the on-prem base pipeline; system is its admin account.
     # The password default matches the Oracle pod the on-prem base pipeline creates, whose
     # own default is "oracle" -- change both together or the CP cannot authenticate.
-    # system is a DBA account. It is the only account the Free image ships, so it is the
+    # system is a DBA account. It is the only account the images ship, so it is the
     # default here; point these at a least-privileged schema owner for anything real.
-    # The user name and password are form fields; host/port/service are recipe-only, so
-    # override those in headless recipe YAML to point at an external Oracle.
+    # The version, user name and password are form fields; host/port/service are
+    # recipe-only, so override those in headless recipe YAML to point at an external Oracle.
+    GUI_CP_ORACLE_VERSION: "19c" # 19c | 23ai
     GUI_CP_ORACLE_DB_HOST: "oracle.tibco-ext.svc.cluster.local"
     GUI_CP_ORACLE_DB_PORT: "1521"
-    GUI_CP_ORACLE_DB_NAME: "FREEPDB1"
+    # The PDB name. Leave empty: it follows the Oracle version above, which boots the PDB
+    # under a fixed name (19c -> ORCLPDB1, 23ai -> FREEPDB1). Set it only to reach a
+    # DIFFERENT PDB on the same database; a name the database never created is a hard
+    # connect failure, not a fallback.
+    GUI_CP_ORACLE_DB_NAME: ""
     GUI_CP_ORACLE_DB_USER_NAME: "system"
     GUI_CP_ORACLE_DB_PASSWORD: "oracle"
+    # Oracle JDBC driver for tibco-cp-base (identity management ships none). Oracle only.
+    # Give a PVC claim holding the jars, or a driver image (jars under /drivers/; needs
+    # Kubernetes >= 1.35 or the ImageVolume feature gate). A claim wins over an image.
+    GUI_CP_JDBC_DRIVER_IMAGE_NAME: ""
+    GUI_CP_JDBC_DRIVER_IMAGE_TAG: ""
+    GUI_CP_JDBC_DRIVER_PVC_CLAIM: ""
 
     # Keycloak external IdP (optional; only used when GUI_CP_INSTALL_KEYCLOAK=true; test envs only)
     GUI_CP_KEYCLOAK_HOST: "" # public host for Keycloak; empty => keycloak.<CP_DNS_DOMAIN>
-    GUI_CP_KEYCLOAK_ADMIN_PASSWORD: "Tibco@123" # Keycloak admin console/API password
-    GUI_CP_KEYCLOAK_DB_PASSWORD: "" # empty => CP DB password (GUI_CP_DB_PASSWORD), else "postgres"; must match the real PostgreSQL password
+    # Per-box secrets (PCP-26244): leave EMPTY and the Keycloak step generates random values per box into
+    # the in-cluster Secret keycloak-credentials. A non-empty value here overrides (and lands in the recipe).
+    GUI_CP_KEYCLOAK_ADMIN_PASSWORD: ""
+    GUI_CP_KEYCLOAK_DB_PASSWORD: "" # password of the dedicated "keycloak" DB role; empty => generated per box
 
     # flow control
     GUI_CP_VALIDATE_CLUSTER_RESOURCE: true
@@ -202,6 +269,7 @@ meta:
     GUI_CP_INSTALL_PLATFORM_AI_AGENT: false
     GUI_CP_INSTALL_PLATFORM_MCP_HUB: false
     GUI_CP_INSTALL_PLATFORM_MFT: false
+    GUI_CP_INSTALL_PLATFORM_BPM: false
   globalEnvVariable:
     REPLACE_RECIPE: true
     PIPELINE_LOG_DEBUG: false
@@ -264,6 +332,11 @@ meta:
     CP_AUDITSERVER_USERNAME: ${GUI_CP_AUDITSERVER_USERNAME:-"elastic"} # optional auditserver username
     CP_AUDITSERVER_PASSWORD: ${GUI_CP_AUDITSERVER_PASSWORD:-""} # optional auditserver password
     CP_AUDITSERVER_INDEX: ${GUI_CP_AUDITSERVER_INDEX:-"audittrail"} # optional auditserver index, default is audittrail
+    # audit-history store (PCP-26760). elasticsearch renders the CP values exactly as before;
+    # quickwit adds global.external.auditserver.mode/quickwit.endpoint via audit_values.yaml.
+    CP_AUDIT_STORE: ${GUI_CP_AUDIT_STORE:-"elasticsearch"} # elasticsearch | quickwit
+    TP_QUICKWIT_NAMESPACE: ${GUI_TP_QUICKWIT_NAMESPACE:-"quickwit"}
+    CP_AUDITSERVER_QUICKWIT_ENDPOINT: ${GUI_CP_AUDITSERVER_QUICKWIT_ENDPOINT:-"http://quickwit.${TP_QUICKWIT_NAMESPACE}.svc.cluster.local:7280"}
 
     # network policies
     TP_CREATE_NETWORK_POLICIES: ${GUI_TP_CREATE_NETWORK_POLICIES:-false}
@@ -282,20 +355,44 @@ meta:
     # two drivers register under, so on this contract the driver name and the engine name are
     # the same string. An explicit GUI_CP_DB_DRIVER overrides it for the same engine.
     CP_DB_DRIVER: ${GUI_CP_DB_DRIVER:-${CP_DB_ENGINE}}
+    # The CP pipeline shares no state with the on-prem base pipeline, so it is told the
+    # Oracle version again and derives the PDB from it the same way the base pipeline does.
+    # An explicit GUI_CP_ORACLE_DB_NAME overrides it, for a PDB this recipe did not create.
+    CP_ORACLE_VERSION: ${GUI_CP_ORACLE_VERSION:-"19c"} # 19c | 23ai
+    CP_ORACLE_DB_NAME: ${GUI_CP_ORACLE_DB_NAME:-$(if [[ "${CP_ORACLE_VERSION}" == "19c" ]]; then echo "ORCLPDB1"; else echo "FREEPDB1"; fi)}
     CP_DB_HOST: $(if [[ "${CP_DB_ENGINE}" == "oracle" ]]; then echo "${GUI_CP_ORACLE_DB_HOST:-oracle.tibco-ext.svc.cluster.local}"; else echo "${GUI_CP_DB_HOST:-postgresql.tibco-ext.svc.cluster.local}"; fi)
     CP_DB_PORT: $(if [[ "${CP_DB_ENGINE}" == "oracle" ]]; then echo "${GUI_CP_ORACLE_DB_PORT:-1521}"; else echo "${GUI_CP_DB_PORT:-5432}"; fi)
     CP_DB_USER_NAME: $(if [[ "${CP_DB_ENGINE}" == "oracle" ]]; then echo "${GUI_CP_ORACLE_DB_USER_NAME:-system}"; else echo "${GUI_CP_DB_USER_NAME:-}"; fi)
-    CP_DB_PASSWORD: $(if [[ "${CP_DB_ENGINE}" == "oracle" ]]; then echo "${GUI_CP_ORACLE_DB_PASSWORD:-oracle}"; else echo "${GUI_CP_DB_PASSWORD:-}"; fi) # CP_RDS_MASTER_PASSWORD in create-rds.sh
-    CP_DB_NAME: $(if [[ "${CP_DB_ENGINE}" == "oracle" ]]; then echo "${GUI_CP_ORACLE_DB_NAME:-FREEPDB1}"; else echo "${GUI_CP_DB_NAME:-postgres}"; fi)
+    CP_DB_PASSWORD: $(if [[ "${CP_DB_ENGINE}" == "oracle" ]]; then echo "${GUI_CP_ORACLE_DB_PASSWORD:-oracle}"; elif [[ "${GUI_TP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER:-false}" == "true" ]]; then echo ""; else echo "${GUI_CP_DB_PASSWORD:-}"; fi) # CP_RDS_MASTER_PASSWORD in create-rds.sh
+    CP_DB_NAME: $(if [[ "${CP_DB_ENGINE}" == "oracle" ]]; then echo "${CP_ORACLE_DB_NAME}"; else echo "${GUI_CP_DB_NAME:-postgres}"; fi)
     CP_DB_SECRET_NAME: ${GUI_CP_DB_SECRET_NAME:-provider-cp-database-credentials}
+    CP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER: $(if [[ "${CP_DB_ENGINE}" != "oracle" && "${GUI_TP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER:-false}" == "true" ]]; then echo "true"; else echo "false"; fi)
     CP_DB_SSL_MODE: ${GUI_CP_DB_SSL_MODE:-"disable"} # verify-full, disable
     CP_DB_SSL_ROOT_CERT: ${GUI_CP_DB_SSL_ROOT_CERT:-""}
     CP_DB_DELETE_ON_UNINSTALL: ${GUI_CP_DB_DELETE_ON_UNINSTALL:-"false"}
+    CP_RERUN_UPGRADE: ${GUI_CP_RERUN_UPGRADE:-"false"}
     CP_ENCRYPTION_SECRET_NAME: ${GUI_CP_ENCRYPTION_SECRET_NAME:-"cporch-encryption-secret"}
     CP_ENCRYPTION_SECRET_KEY: ${GUI_CP_ENCRYPTION_SECRET_KEY:-"CP_ENCRYPTION_SECRET"}
     CP_DB_SSL_ROOT_CERT_SECRET_NAME: ${GUI_CP_DB_SSL_ROOT_CERT_SECRET_NAME:-"db-ssl-root-cert"}
     CP_DB_SSL_ROOT_CERT_FILENAME: ${GUI_CP_DB_SSL_ROOT_CERT_FILENAME:-"db_ssl_root.cert"}
+    # The MCP Hub's DB SSL mode: the CP mode on oracle, where the Hub's schema runners must
+    # connect over TCPS like the rest of the CP. Always disable on postgres, which is what the
+    # Hub has rendered with so far: its chart already honours this key on postgres, so the CP
+    # value there would switch every postgres verify-full Hub to TLS, a separate change.
+    # Declared after CP_DB_ENGINE and CP_DB_SSL_MODE, which it reads.
+    CP_MCP_HUB_DB_SSL_MODE: $(if [[ "${CP_DB_ENGINE}" == "oracle" ]]; then printf '%s' "${CP_DB_SSL_MODE}"; else echo "disable"; fi)
+    # The CA the Hub verifies the DB against: the CP's on oracle, the Hub chart's own defaults
+    # on postgres, so a postgres Hub renders exactly as before whatever the CP CA names are.
+    # Declared after the CP_DB_SSL_ROOT_CERT_* keys they read.
+    CP_MCP_HUB_DB_SSL_ROOT_CERT_SECRET_NAME: $(if [[ "${CP_DB_ENGINE}" == "oracle" ]]; then printf '%s' "${CP_DB_SSL_ROOT_CERT_SECRET_NAME}"; else echo "db-ssl-root-cert"; fi)
+    CP_MCP_HUB_DB_SSL_ROOT_CERT_FILENAME: $(if [[ "${CP_DB_ENGINE}" == "oracle" ]]; then printf '%s' "${CP_DB_SSL_ROOT_CERT_FILENAME}"; else echo "db_ssl_root.cert"; fi)
     CP_MANAGE_DB_SCHEMA: ${GUI_CP_MANAGE_DB_SCHEMA:-"true"}
+    # Oracle JDBC driver for tibco-cp-base. The source is derived from which input is set: a
+    # PVC claim wins, otherwise the image. The claim must be declared before the source.
+    CP_JDBC_DRIVER_PVC_CLAIM: ${GUI_CP_JDBC_DRIVER_PVC_CLAIM:-""}
+    CP_JDBC_DRIVER_SOURCE: $(if [[ -n "${CP_JDBC_DRIVER_PVC_CLAIM}" ]]; then echo "pvc"; else echo "image"; fi) # pvc | image
+    CP_JDBC_DRIVER_IMAGE_NAME: ${GUI_CP_JDBC_DRIVER_IMAGE_NAME:-""}
+    CP_JDBC_DRIVER_IMAGE_TAG: ${GUI_CP_JDBC_DRIVER_IMAGE_TAG:-""}
 
     # CP mail server
     CP_MAIL_MAILDEV_SERVICE_NAME: ${GUI_CP_MAIL_MAILDEV_SERVICE_NAME:-"development-mailserver"}
@@ -333,27 +430,47 @@ meta:
     TP_TLS_KEY_HYBRID_PROXY: ${GUI_TP_TLS_KEY_HYBRID_PROXY:-""} # the tls.key for hybrid-proxy ingress
 
     # CP version see: https://docs.tibco.com/pub/platform-cp/latest/doc/html/Default.htm#Installation/helm-chart-version-matrix.htm
-    CP_PLATFORM_TIBCO_CP_BASE_VERSION: ${GUI_CP_PLATFORM_TIBCO_CP_BASE_VERSION:-1.20.0} # use ^1.0.0 for latest
-    CP_PLATFORM_INTEGRATION_BW_VERSION: ${GUI_CP_PLATFORM_INTEGRATION_BW_VERSION:-1.20.0} # use ^1.0.0 for latest
-    CP_PLATFORM_INTEGRATION_FLOGO_VERSION: ${GUI_CP_PLATFORM_INTEGRATION_FLOGO_VERSION:-1.20.0} # use ^1.0.0 for latest
+    CP_PLATFORM_TIBCO_CP_BASE_VERSION: ${GUI_CP_PLATFORM_TIBCO_CP_BASE_VERSION:-1.22.0} # use ^1.0.0 for latest
+    CP_PLATFORM_INTEGRATION_BW_VERSION: ${GUI_CP_PLATFORM_INTEGRATION_BW_VERSION:-1.22.0} # use ^1.0.0 for latest
+    CP_PLATFORM_INTEGRATION_FLOGO_VERSION: ${GUI_CP_PLATFORM_INTEGRATION_FLOGO_VERSION:-1.22.0} # use ^1.0.0 for latest
     CP_PLATFORM_INTEGRATION_SB_VERSION: ${GUI_CP_PLATFORM_INTEGRATION_SB_VERSION:-1.16.0} # use ^1.0.0 for latest
     CP_PLATFORM_INTEGRATION_BC_VERSION: ${GUI_CP_PLATFORM_INTEGRATION_BC_VERSION:-"~1.19.0-0"} # use ~1.19.0-0 for latest alpha/stable
-    CP_PLATFORM_TIBCOHUB_VERSION: ${GUI_CP_PLATFORM_TIBCOHUB_VERSION:-1.20.0} # use ^1.0.0 for latest
-    CP_PLATFORM_MESSAGING_VERSION: ${GUI_CP_PLATFORM_MESSAGING_VERSION:-1.19.23} # use ^1.0.0 for latest
-    CP_PLATFORM_HAWK_VERSION: ${GUI_CP_PLATFORM_HAWK_VERSION:-1.20.8} # use ^1.0.0 for latest
-    CP_PLATFORM_EVENTPROCESSING_VERSION: ${GUI_CP_PLATFORM_EVENTPROCESSING_VERSION:-1.17.0} # use ^1.0.0 for latest
+    CP_PLATFORM_TIBCOHUB_VERSION: ${GUI_CP_PLATFORM_TIBCOHUB_VERSION:-1.22.0} # use ^1.0.0 for latest
+    CP_PLATFORM_MESSAGING_VERSION: ${GUI_CP_PLATFORM_MESSAGING_VERSION:-1.22.14} # use ^1.0.0 for latest
+    CP_PLATFORM_HAWK_VERSION: ${GUI_CP_PLATFORM_HAWK_VERSION:-1.22.14} # use ^1.0.0 for latest
+    CP_PLATFORM_EVENTPROCESSING_VERSION: ${GUI_CP_PLATFORM_EVENTPROCESSING_VERSION:-1.22.0} # use ^1.0.0 for latest
     CP_PLATFORM_AI_AGENT_VERSION: ${GUI_CP_PLATFORM_AI_AGENT_VERSION:-"~1.16.0-0"} # use ~1.16.0-0 for latest alpha/stable
-    CP_PLATFORM_MCP_HUB_VERSION: ${GUI_CP_PLATFORM_MCP_HUB_VERSION:-"~1.17.0-0"} # use ~1.17.0-0 for latest alpha/stable
+    CP_PLATFORM_MCP_HUB_VERSION: ${GUI_CP_PLATFORM_MCP_HUB_VERSION:-"1.22.0"} # exact GA, bumped at each Hub GA; ranges resolve to branch builds, PCP-26423
     CP_PLATFORM_MFT_VERSION: ${GUI_CP_PLATFORM_MFT_VERSION:-1.0.0} # use ^1.0.0 for latest
+    CP_PLATFORM_BPM_VERSION: ${GUI_CP_PLATFORM_BPM_VERSION:-1.0.0} # use ^1.0.0 for latest
     
     # CP AI MCP servers
     TP_AI_ENABLE_CP_MCP_SERVER: ${GUI_TP_AI_ENABLE_CP_MCP_SERVER:-false}
     TP_AI_ENABLE_O11Y_MCP_SERVER: ${GUI_TP_AI_ENABLE_O11Y_MCP_SERVER:-false}
     TP_AI_ENABLE_BW_MCP_SERVER: ${GUI_TP_AI_ENABLE_BW_MCP_SERVER:-false}
     TP_AI_ENABLE_FLOGO_MCP_SERVER: ${GUI_TP_AI_ENABLE_FLOGO_MCP_SERVER:-false}
-    TP_AI_ENABLE_MCP_HUB: ${GUI_TP_AI_ENABLE_MCP_HUB:-false}
+    # Derived from the Install toggles, never set on their own: an add-on that is installed but not
+    # wired into the web-server (or wired but not installed) is never a valid combination. A stale
+    # GUI_TP_AI_ENABLE_MCP_HUB / GUI_CP_ENABLE_AI_AGENT_CONFIG still set in guiEnv is ignored.
+    TP_AI_ENABLE_MCP_HUB: ${GUI_CP_INSTALL_PLATFORM_MCP_HUB:-false}
     CP_MCP_HUB_PERSISTENCE: ${GUI_CP_MCP_HUB_PERSISTENCE:-false}
-    CP_ENABLE_AI_AGENT_CONFIG: ${GUI_CP_ENABLE_AI_AGENT_CONFIG:-false}
+
+    # PCP-24947 - MCP Hub UI feature gates. The `:-` fallbacks repeat the chart defaults so
+    # that an OLD recipe (one whose guiEnv predates this block) renders exactly as it did.
+    CP_MCP_HUB_ENABLE_STANDALONE_GATEWAY: ${GUI_CP_MCP_HUB_ENABLE_STANDALONE_GATEWAY:-false}
+    CP_MCP_HUB_ENABLE_ENGINE_DRIVER_DISPATCH: ${GUI_CP_MCP_HUB_ENABLE_ENGINE_DRIVER_DISPATCH:-false}
+    CP_MCP_HUB_ENABLE_VS_GATEWAY_TOKENS: ${GUI_CP_MCP_HUB_ENABLE_VS_GATEWAY_TOKENS:-false}
+    CP_MCP_HUB_ENABLE_CONNECT_GATEWAY: ${GUI_CP_MCP_HUB_ENABLE_CONNECT_GATEWAY:-false}
+    CP_MCP_HUB_DIALHOME_ENABLED: ${GUI_CP_MCP_HUB_DIALHOME_ENABLED:-false}
+    CP_MCP_HUB_DIALHOME_HUB_URL: ${GUI_CP_MCP_HUB_DIALHOME_HUB_URL:-""}
+    CP_MCP_HUB_DIALHOME_GATEWAY_CHART_REPO: ${GUI_CP_MCP_HUB_DIALHOME_GATEWAY_CHART_REPO:-""}
+    CP_MCP_HUB_DIALHOME_GATEWAY_CHART_VERSION: ${GUI_CP_MCP_HUB_DIALHOME_GATEWAY_CHART_VERSION:-""}
+    CP_MCP_HUB_DIALHOME_AGENT_IMAGE_TAG: ${GUI_CP_MCP_HUB_DIALHOME_AGENT_IMAGE_TAG:-""}
+    CP_MCP_HUB_DIALHOME_AGENT_IMAGE_PULL_SECRET: ${GUI_CP_MCP_HUB_DIALHOME_AGENT_IMAGE_PULL_SECRET:-""}
+    CP_MCP_HUB_DIALHOME_CONTAINER_REGISTRY_URL: ${GUI_CP_MCP_HUB_DIALHOME_CONTAINER_REGISTRY_URL:-""}
+    CP_MCP_HUB_DIALHOME_CONTAINER_REGISTRY_REPOSITORY: ${GUI_CP_MCP_HUB_DIALHOME_CONTAINER_REGISTRY_REPOSITORY:-""}
+
+    CP_ENABLE_AI_AGENT_CONFIG: ${GUI_CP_INSTALL_PLATFORM_AI_AGENT:-false}
 
     # CP AI Agent env
     TP_AI_MCP_TRANSPORT: ${GUI_TP_AI_MCP_TRANSPORT:-"streamable-http"}
@@ -373,18 +490,18 @@ meta:
     CP_INSTALL_MAILDEV_INGRESS: ${GUI_CP_INSTALL_MAILDEV_INGRESS:-true}
     # Keycloak external IdP (optional; for MCP Hub inbound-VS OAuth, test envs only)
     # Keycloak (optional; test-env IdP). Fixed values (realm mcp-inbound, admin user, DB name/user
-    # keycloak/postgres, DCR voucher 10 uses / 30d) are inlined in the chart step below; only the
+    # keycloak/keycloak, DCR voucher 10 uses / 30d) are inlined in the chart step below; only the
     # 4 knobs below are overridable.
     CP_INSTALL_KEYCLOAK: ${GUI_CP_INSTALL_KEYCLOAK:-false}
     CP_KEYCLOAK_HOST: ${GUI_CP_KEYCLOAK_HOST:-"keycloak.${CP_DNS_DOMAIN}"}
-    CP_KEYCLOAK_ADMIN_PASSWORD: ${GUI_CP_KEYCLOAK_ADMIN_PASSWORD:-"Tibco@123"} # stable so postDeploy admin API works across restarts
+    CP_KEYCLOAK_ADMIN_PASSWORD: ${GUI_CP_KEYCLOAK_ADMIN_PASSWORD:-""}
     # Keycloak always uses the shared PostgreSQL pod, never the CP engine, because it only
     # supports a PostgreSQL JDBC URL here. The GUI_CP_DB_* keys describe that PostgreSQL
     # connection on BOTH engine arms (the Oracle connection lives in GUI_CP_ORACLE_DB_*),
     # so these need no engine branch and resolve exactly as before on the postgres arm.
     CP_KEYCLOAK_DB_HOST: ${GUI_CP_DB_HOST:-"postgresql.tibco-ext.svc.cluster.local"}
     CP_KEYCLOAK_DB_PORT: ${GUI_CP_DB_PORT:-"5432"}
-    CP_KEYCLOAK_DB_PASSWORD: ${GUI_CP_KEYCLOAK_DB_PASSWORD:-${GUI_CP_DB_PASSWORD:-postgres}}
+    CP_KEYCLOAK_DB_PASSWORD: ${GUI_CP_KEYCLOAK_DB_PASSWORD:-""}
     CP_STORAGE_CREATE_PV: ${GUI_CP_STORAGE_CREATE_PV:-false} # create PV for control-plane-pv for Kind, MicroK8s and Azure use case
     CP_INSTALL_TIBCO_CP_BASE: ${GUI_CP_INSTALL_TIBCO_CP_BASE:-true}
     CP_INSTALL_PLATFORM_TIBCOHUB: ${GUI_CP_INSTALL_PLATFORM_TIBCOHUB:-true}
@@ -400,6 +517,7 @@ meta:
     CP_INSTALL_PLATFORM_AI_AGENT: ${GUI_CP_INSTALL_PLATFORM_AI_AGENT:-false}
     CP_INSTALL_PLATFORM_MCP_HUB: ${GUI_CP_INSTALL_PLATFORM_MCP_HUB:-false}
     CP_INSTALL_PLATFORM_MFT: ${GUI_CP_INSTALL_PLATFORM_MFT:-false}
+    CP_INSTALL_PLATFORM_BPM: ${GUI_CP_INSTALL_PLATFORM_BPM:-false}
   tools:
     yq: "4.40" # this also have the logic to create soft link of yq-4.40 --> yq
 preTasks:
@@ -419,12 +537,104 @@ preTasks:
           echo "  The default Oracle account is system, a DBA account. Point the CP at a"
           echo "  least-privileged schema owner before using this for anything real."
           echo "  Connecting to ${CP_DB_HOST}:${CP_DB_PORT} service ${CP_DB_NAME} as ${CP_DB_USER_NAME}."
+          # Unlike the warnings around it this one exits: the PDB name is not advisory. A
+          # name the on-prem base pipeline never created is a hard connect failure, and the
+          # two pipelines share no state, so an Oracle version that disagrees between them
+          # can only be caught here.
+          case "${CP_ORACLE_VERSION}" in
+            19c)
+              _cp_version_pdb="ORCLPDB1"
+              _cp_other_pdb="FREEPDB1"
+              ;;
+            23ai)
+              _cp_version_pdb="FREEPDB1"
+              _cp_other_pdb="ORCLPDB1"
+              ;;
+            *)
+              echo "ERROR: CP Oracle version must be 19c or 23ai, got: ${CP_ORACLE_VERSION}"
+              exit 1
+              ;;
+          esac
+          if [[ -z "${CP_ORACLE_DB_NAME}" ]]; then
+            echo "ERROR: the Oracle PDB name resolved to empty."
+            exit 1
+          fi
+          # An explicit PDB still wins, EXCEPT when it is the other version's PDB. That is
+          # never a deliberate choice: each image only ever creates one of the two names.
+          # FREEPDB1 was the hardcoded value of this field before the version selector
+          # existed, so every recipe saved or exported before it still carries it, and left
+          # alone it pairs silently with the version default and fails every connection.
+          if [[ "${CP_ORACLE_DB_NAME}" == "${_cp_other_pdb}" ]]; then
+            echo "ERROR: Oracle ${CP_ORACLE_VERSION} never creates PDB ${CP_ORACLE_DB_NAME};"
+            echo "       that is the other version's PDB. It creates ${_cp_version_pdb}."
+            echo "       The database would come up healthy and every connection would fail"
+            echo "       ORA-12514. Clear CP Oracle DB name to follow the version, or select"
+            echo "       the Oracle version that does create ${CP_ORACLE_DB_NAME}."
+            exit 1
+          fi
+          if [[ "${CP_ORACLE_DB_NAME}" != "${_cp_version_pdb}" ]]; then
+            echo "  WARNING: Oracle ${CP_ORACLE_VERSION} creates PDB ${_cp_version_pdb}, but an"
+            echo "  explicit PDB ${CP_ORACLE_DB_NAME} was set. That is only correct for a PDB"
+            echo "  this pipeline did not create. Against the Oracle the on-prem base pipeline"
+            echo "  deploys, this connection fails. Clear CP Oracle DB name to follow the"
+            echo "  version."
+          fi
+          echo "  Oracle version: ${CP_ORACLE_VERSION}, PDB ${CP_ORACLE_DB_NAME}."
+          echo "  This MUST be the version selected in the on-prem base pipeline."
           case "${CP_MANAGE_DB_SCHEMA}" in
             [Tt][Rr][Uu][Ee])
               echo "  CP Manage DB Schema is on. This needs a tibco-cp-base whose"
               echo "  core-cp-scripts image carries an Oracle client and whose schema Job"
               echo "  emits ORACLE_HOST/ORACLE_PORT. On an older chart the Job fails and the"
               echo "  install waits out its timeout first. Turn this off if unsure."
+              ;;
+          esac
+          # Identity management in tibco-cp-base ships no Oracle JDBC driver and the chart
+          # refuses to render without one, so refuse here, before anything is installed.
+          # Only tibco-cp-base consumes it: a run that skips that release needs none.
+          case "${CP_INSTALL_TIBCO_CP_BASE}" in
+            [Tt][Rr][Uu][Ee])
+              if [[ "${CP_JDBC_DRIVER_SOURCE}" == "pvc" && -n "${CP_JDBC_DRIVER_PVC_CLAIM}" ]]; then
+                echo "  Oracle JDBC driver: PVC ${CP_JDBC_DRIVER_PVC_CLAIM}."
+              elif [[ "${CP_JDBC_DRIVER_SOURCE}" == "image" && -n "${CP_JDBC_DRIVER_IMAGE_NAME}" && -n "${CP_JDBC_DRIVER_IMAGE_TAG}" ]]; then
+                echo "  Oracle JDBC driver: image ${CP_JDBC_DRIVER_IMAGE_NAME}:${CP_JDBC_DRIVER_IMAGE_TAG}."
+              else
+                echo "ERROR: tibco-cp-base on oracle needs an Oracle JDBC driver, none is complete."
+                echo "       Set CP JDBC driver image name AND tag (jars under /drivers/; needs"
+                echo "       Kubernetes >= 1.35 or the ImageVolume feature gate), or a CP JDBC"
+                echo "       driver PVC claim holding the jars."
+                exit 1
+              fi
+              ;;
+          esac
+          # The MCP Hub gets the CP SSL mode on oracle. Its Oracle arm takes only disable or
+          # verify-full, and tibco-cp-base refuses anything else only when it is in this run,
+          # at render time, so check here before anything installs. On verify-full the Hub's
+          # schema runners and the Hub application both connect over TCPS, which only a Hub
+          # chart with Oracle TLS support does; the recipe cannot tell which chart it gets, so
+          # it notes what that needs and proceeds.
+          # Exactly "true", as the hub chart's condition: the runner installs a chart only then.
+          case "${CP_INSTALL_PLATFORM_MCP_HUB}" in
+            true)
+              case "${CP_DB_SSL_MODE}" in
+                disable)
+                  ;;
+                verify-full)
+                  echo "  NOTE: MCP Hub on oracle with CP DB SSL mode verify-full. The Hub connects"
+                  echo "  to Oracle over TCPS only with a tibco-cp-mcp-hub chart that supports Oracle"
+                  echo "  TLS: a 1.23.0 feature alpha that includes it, set per run with"
+                  echo "  GUI_CP_PLATFORM_MCP_HUB_VERSION. The default 1.22.0 GA Hub has no Oracle"
+                  echo "  support at all, and older Hub charts fail their db-setup hook. The CA"
+                  echo "  Secret (GUI_CP_DB_SSL_ROOT_CERT_SECRET_NAME, default db-ssl-root-cert, key"
+                  echo "  GUI_CP_DB_SSL_ROOT_CERT_FILENAME, default db_ssl_root.cert) must already"
+                  echo "  exist in the CP namespace: this pipeline does not create it."
+                  ;;
+                *)
+                  echo "ERROR: MCP Hub on oracle needs CP DB SSL mode disable or verify-full"
+                  echo "       (case-sensitive), got: ${CP_DB_SSL_MODE}"
+                  exit 1
+                  ;;
+              esac
               ;;
           esac
           ;;
@@ -750,6 +960,15 @@ helmCharts:
           # transitional: the engine now reaches the chart as global.external.db_type. This
           # key stays until no supported tibco-cp-base reads it, then it is removed.
           dbEngine: ${CP_DB_ENGINE}
+          # Oracle JDBC driver for identity management; ignored on postgres. The image follows
+          # the CP container registry and pull secret above.
+          jdbcDriver:
+            source: "${CP_JDBC_DRIVER_SOURCE}"
+            image:
+              name: "${CP_JDBC_DRIVER_IMAGE_NAME}"
+              tag: "${CP_JDBC_DRIVER_IMAGE_TAG}"
+            pvc:
+              claimName: "${CP_JDBC_DRIVER_PVC_CLAIM}"
           db_ssl_root_cert_secretname: "${CP_DB_SSL_ROOT_CERT_SECRET_NAME}"
           db_ssl_root_cert_filename: "${CP_DB_SSL_ROOT_CERT_FILENAME}"
           # Enable or disable hybrid connectivity
@@ -762,6 +981,7 @@ helmCharts:
             password: "${DP_CHART_REPO_TOKEN}"
         cp:
           deleteDBOnUninstall: "${CP_DB_DELETE_ON_UNINSTALL}"
+          rerunUpgrade: "${CP_RERUN_UPGRADE}"
           enableResourceConstraints: ${CP_GLOBAL_ENABLE_RESOURCE_CONSTRAINTS}
         external:
           cpEncryptionSecretName: "${CP_ENCRYPTION_SECRET_NAME}"
@@ -1033,13 +1253,37 @@ helmCharts:
     wait: true
     timeout: 1h
     createNamespace: ${CP_CREATE_NAMESPACE}
-    extra: "--values tls_values.yaml --values tls_router_values.yaml --values tls_hybrid_proxy_values.yaml --values volume_values.yaml --values log_values.yaml"
+    extra: "--values tls_values.yaml --values tls_router_values.yaml --values tls_hybrid_proxy_values.yaml --values volume_values.yaml --values log_values.yaml --values audit_values.yaml"
   hooks:
     preDeploy:
       ignoreErrors: false
       base64Encoded: false
       skip: false
       content: |
+        # PCP-26244, opt-in (GUI_TP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER=true on the postgres engine):
+        # the superuser password was generated in-cluster by the base recipe, so db_password is empty and
+        # tibco-cp-base skips its own Secret (templates/secret.yaml). Pre-create ${CP_DB_SECRET_NAME} here
+        # from ${CP_EXT_NAMESPACE}/postgresql-superuser; every CP consumer reads it via secretKeyRef.
+        # The value only travels through a pipe (never argv, a shell variable, the recipe or the log).
+        if [[ "${CP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER}" == "true" ]]; then
+          kubectl get secret -n ${CP_EXT_NAMESPACE} postgresql-superuser >/dev/null \
+            || { echo "ERROR: ${CP_EXT_NAMESPACE}/postgresql-superuser not found; set the same flag on the base recipe"; exit 1; }
+          # ⛔ Do NOT (re)apply the namespace here. The namespace step above created it with its labels
+          # via kubectl apply; a second client-side apply WITHOUT those labels removes them (3-way
+          # merge), and the CP NetworkPolicies select on platform.tibco.com/controlplane-instance-id,
+          # so every intra-CP call is refused (measured on a test build, 2026-10-16).
+          kubectl get namespace ${CP_NAMESPACE} >/dev/null \
+            || { echo "ERROR: namespace ${CP_NAMESPACE} not found (GUI_CP_CREATE_NAMESPACE=false needs it pre-created)"; exit 1; }
+          # Created once from the superuser Secret; an existing one is reused unchanged (never rewritten).
+          if kubectl get secret -n ${CP_NAMESPACE} ${CP_DB_SECRET_NAME} >/dev/null 2>&1; then
+            echo "reusing existing ${CP_NAMESPACE}/${CP_DB_SECRET_NAME}"
+          else
+            { printf 'USERNAME=%s\nPASSWORD=' "${CP_DB_USER_NAME}"
+              kubectl get secret -n ${CP_EXT_NAMESPACE} postgresql-superuser -o jsonpath='{.data.postgres-password}' | base64 -d
+              printf '\n'; } \
+              | kubectl create secret generic ${CP_DB_SECRET_NAME} -n ${CP_NAMESPACE} --from-env-file=/dev/stdin
+          fi
+        fi
         # optional chart values fields
         touch tls_values.yaml
         if [[ -n "${TP_TLS_CERT}" || "${TP_GENERATE_CERTIFICATES}" == "true" ]]; then
@@ -1096,6 +1340,45 @@ helmCharts:
           echo "PVC values:"
           cat volume_values.yaml
         fi
+        # >>> audit-store (PCP-26760): extracted and run by tests/unit/bats/test_audit_store_guard.bats
+        # elasticsearch leaves audit_values.yaml EMPTY, so the CP values are byte-identical to
+        # before. quickwit selects the bring-your-own Quickwit audit store (tibco-cp-base keys
+        # global.external.auditserver.mode + .quickwit.endpoint; needs a tibco-cp-base build
+        # that has them). Anything else is refused rather than silently falling back to ES.
+        : > audit_values.yaml
+        case "${CP_AUDIT_STORE}" in
+          elasticsearch) ;;
+          quickwit)
+            # The o11y pipeline installs Quickwit first. Fail here, readably, rather than wire the
+            # CP to a Service that does not exist (audit writes would only fail later, at runtime).
+            if [[ "${CP_AUDITSERVER_QUICKWIT_ENDPOINT}" == "http://quickwit.${TP_QUICKWIT_NAMESPACE}.svc.cluster.local:7280" ]]; then
+              if ! kubectl get service quickwit -n "${TP_QUICKWIT_NAMESPACE}" >/dev/null 2>&1; then
+                echo "ERROR: CP audit store is quickwit but service quickwit is not in namespace ${TP_QUICKWIT_NAMESPACE}: run the o11y pipeline with GUI_CP_AUDIT_STORE=quickwit first"
+                exit 1
+              fi
+              # The cp-config-quickwit NetworkPolicy admits only the namespaces of the CP instance
+              # the o11y pipeline was given. Another id here passes the Service check, and then
+              # every audit write is blocked at runtime, so refuse it now. No policy = no check.
+              _qw_np_cp_id="$(kubectl get networkpolicy quickwit -n "${TP_QUICKWIT_NAMESPACE}" \
+                -o jsonpath='{.spec.ingress[0].from[0].namespaceSelector.matchLabels.platform\.tibco\.com/controlplane-instance-id}' 2>/dev/null || true)"
+              if [[ -n "${_qw_np_cp_id}" && "${_qw_np_cp_id}" != "${CP_INSTANCE_ID}" ]]; then
+                echo "ERROR: Quickwit in namespace ${TP_QUICKWIT_NAMESPACE} admits only CP instance '${_qw_np_cp_id}' (its NetworkPolicy), but this CP is '${CP_INSTANCE_ID}': run the o11y pipeline again with GUI_CP_INSTANCE_ID=${CP_INSTANCE_ID}, or set the same CP instance ID in both pipelines"
+                exit 1
+              fi
+            fi
+            yq eval -i '
+              (.global.external.auditserver.mode = "quickwit") |
+              (.global.external.auditserver.quickwit.endpoint = strenv(CP_AUDITSERVER_QUICKWIT_ENDPOINT))
+              ' audit_values.yaml
+            echo "Audit values:"
+            cat audit_values.yaml
+            ;;
+          *)
+            echo "ERROR: CP audit store must be elasticsearch or quickwit, got: '${CP_AUDIT_STORE}'"
+            exit 1
+            ;;
+        esac
+        # <<< audit-store
         touch log_values.yaml
         if [[ "${CP_LOG_ENABLE}" == "true" && -z "${CP_LOG_PASSWORD}" ]]; then
           # update es logging password
@@ -1136,6 +1419,40 @@ helmCharts:
           echo "CP_ENCRYPTION_SECRET_NAME secret not found, Creating a new secret with random value"
           kubectl create secret -n $CP_NAMESPACE generic $CP_ENCRYPTION_SECRET_NAME --from-literal=$CP_ENCRYPTION_SECRET_KEY=$(openssl rand -base64 48 | tr -dc A-Za-z0-9 | head -c44)
         fi
+    postDeploy:
+      ignoreErrors: false
+      base64Encoded: false
+      skip: false
+      content: |
+        # PCP-27739: the MCP Hub test console's tp-o11y-service package runs its admin cases only when Secret
+        # o11y-service-e2e-credentials holds E2E_ADMIN_PASSWORD (its ready check: admin = Boolean(E2E_ADMIN_PASSWORD)).
+        # The console's hook in tp-base-on-prem.yaml creates that Secret before this recipe runs and cannot
+        # know the admin login, so it is added here, after the release that is given it (adminInitialPassword).
+        # Only the keys the Secret lacks (a value set by hand is kept), read with printenv (never pasted into
+        # this script), never echoed, and best-effort: the subshell never changes this hook's result. If the
+        # test tools are installed after the Control Plane, re-running this recipe adds the keys.
+        (
+          _o11y_ns="test-console" # TP_MCP_TEST_CONSOLE_NAMESPACE in tp-base-on-prem.yaml
+          _o11y="$(kubectl get secret o11y-service-e2e-credentials -n "${_o11y_ns}" --ignore-not-found -o name)" || exit 0
+          [ -n "${_o11y}" ] || exit 0
+          _o11y_data="$(kubectl get secret o11y-service-e2e-credentials -n "${_o11y_ns}" -o jsonpath='{.data}')" || exit 0
+          _patch=""
+          for _k in E2E_ADMIN_EMAIL E2E_ADMIN_PASSWORD; do
+            case "${_o11y_data}" in *"\"${_k}\":"*) continue ;; esac
+            case "${_k}" in
+              E2E_ADMIN_EMAIL) _v="$(printenv CP_ADMIN_EMAIL)" || _v="" ;;
+              E2E_ADMIN_PASSWORD) _v="$(printenv CP_ADMIN_PASSWORD)" || _v="" ;;
+            esac
+            [ -n "${_v}" ] || continue
+            _v="$(printf '%s' "${_v}" | base64 | tr -d '\n')"
+            _patch="${_patch:+${_patch},}\"${_k}\":\"${_v}\""
+          done
+          [ -n "${_patch}" ] || exit 0
+          kubectl patch secret o11y-service-e2e-credentials -n "${_o11y_ns}" --type=merge \
+            -p "{\"data\":{${_patch}}}" >/dev/null \
+            && echo "Added the CP admin login to o11y-service-e2e-credentials"
+          exit 0
+        )
 - name: tibco-cp-bw
   version: ${CP_PLATFORM_INTEGRATION_BW_VERSION}
   condition: ${CP_INSTALL_PLATFORM_INTEGRATION_BW}
@@ -1483,6 +1800,7 @@ helmCharts:
       global:
         cp:
           deleteDBOnUninstall: "${CP_DB_DELETE_ON_UNINSTALL}"
+          rerunUpgrade: "${CP_RERUN_UPGRADE}"
         tibco:
           enableResourceConstraints: ${CP_GLOBAL_ENABLE_RESOURCE_CONSTRAINTS}
           controlPlaneInstanceId: ${CP_INSTANCE_ID}
@@ -1500,7 +1818,19 @@ helmCharts:
           environment: "${CP_EXTERNAL_ENVIRONMENT}"
           # ai-agent DB resource names, to use same DB as CP Base, use the same name provider-cp-database-config
           db_config_name: "provider-cp-database-config"
-          db_secret_name: "provider-cp-database-credentials"
+          db_secret_name: ${CP_DB_SECRET_NAME}
+          # The CONTROL PLANE's engine, the same key and variable tibco-cp-base is given above.
+          # Helm shares no `global` between releases, and the chart (1.23.0-alpha.3 and later)
+          # treats a missing db_type as postgres: on an oracle CP its schema Job then runs psql
+          # against the Oracle listener and the release never becomes ready.
+          db_type: ${CP_DB_ENGINE}
+          # Oracle: the PDB the chart's oracle validator requires (cp-base's ConfigMap carries
+          # the same value). Postgres: unused while db_config_name points at cp-base's ConfigMap.
+          db_name: ${CP_DB_NAME}
+          # Not ${CP_DB_SSL_MODE}: this chart accepts only "disable" on oracle, and on postgres a
+          # non-disable value turns on TLS and mounts the root-cert Secret. "disable" is the
+          # chart default this release has always rendered with.
+          db_ssl_mode: "disable"
       env:
         mcpTransport: ${TP_AI_MCP_TRANSPORT}
         langsmith:
@@ -1547,8 +1877,9 @@ helmCharts:
         env:
           - name: KC_BOOTSTRAP_ADMIN_USERNAME
             value: "admin"
+          # PCP-26244: per-box secrets from the in-cluster Secret written by the preDeploy hook
           - name: KC_BOOTSTRAP_ADMIN_PASSWORD
-            value: "${CP_KEYCLOAK_ADMIN_PASSWORD}"
+            valueFrom: { secretKeyRef: { name: keycloak-credentials, key: admin-password } }
           - name: KC_HOSTNAME
             value: "https://${CP_KEYCLOAK_HOST}"
           - name: KC_HTTP_ENABLED
@@ -1562,10 +1893,11 @@ helmCharts:
             value: "postgres"
           - name: KC_DB_URL
             value: "jdbc:postgresql://${CP_KEYCLOAK_DB_HOST}:${CP_KEYCLOAK_DB_PORT}/keycloak"
+          # a dedicated "keycloak" role, never the CP Postgres superuser (PCP-26244)
           - name: KC_DB_USERNAME
-            value: "postgres"
+            value: "keycloak"
           - name: KC_DB_PASSWORD
-            value: "${CP_KEYCLOAK_DB_PASSWORD}"
+            valueFrom: { secretKeyRef: { name: keycloak-credentials, key: db-password } }
         ports:
           http:
             enabled: true
@@ -1643,16 +1975,51 @@ helmCharts:
         # realm import ConfigMap. Realm is defined inline here as the single source of
         # truth - the recipe runs containerized with no adjacent files at deploy time.
         kubectl create namespace ${CP_EXT_NAMESPACE} --dry-run=client -o yaml | kubectl apply -f -
-        # Ensure the dedicated keycloak database exists in the shared CP PostgreSQL.
-        # Keycloak (start mode) creates its tables but not its database, so create it here (idempotent).
+        # PCP-26244: per-box Keycloak credentials, never a committed default. Generated ONCE per box
+        # into the in-cluster Secret keycloak-credentials and reused on re-runs; a non-empty
+        # GUI_CP_KEYCLOAK_*_PASSWORD overrides. Values only travel through pipes (never argv or a log).
+        _kc_gen() { head -c 64 /dev/urandom | base64 | tr -d '/+=\n' | head -c 32; }
+        _kc_admin() {
+          if [[ -n "${CP_KEYCLOAK_ADMIN_PASSWORD}" ]]; then printf '%s' "${CP_KEYCLOAK_ADMIN_PASSWORD}"; return; fi
+          # Re-run on a box built before PCP-26244: its admin user was bootstrapped from the old literal
+          # env value. Carry that over, or kcadm (and the operator) would be locked out.
+          kubectl get deploy -n ${CP_EXT_NAMESPACE} keycloak-generic-chart \
+            -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="KC_BOOTSTRAP_ADMIN_PASSWORD")].value}' 2>/dev/null \
+            | grep . || _kc_gen
+        }
+        _kc_db() { if [[ -n "${CP_KEYCLOAK_DB_PASSWORD}" ]]; then printf '%s' "${CP_KEYCLOAK_DB_PASSWORD}"; else _kc_gen; fi; }
+        if ! kubectl get secret -n ${CP_EXT_NAMESPACE} keycloak-credentials >/dev/null 2>&1; then
+          { printf 'admin-password='; _kc_admin | tr -d '\n'; printf '\ndb-password='; _kc_db; printf '\n'; } \
+            | kubectl create secret generic keycloak-credentials -n ${CP_EXT_NAMESPACE} --from-env-file=/dev/stdin
+        fi
+        # Dedicated "keycloak" DB role + database in the shared CP PostgreSQL (Keycloak start mode creates
+        # its tables but not its database). The superuser step uses the postgres pod's OWN in-pod env, so
+        # no recipe constant. stdin = line 1 the role password (from the Secret), then the SQL script; the
+        # password reaches psql via its environment (\getenv), never argv, so it is not in /proc/<pid>/cmdline;
+        # statement/audit logging is off for the session, so the password never reaches the PG log.
+        # Idempotent; on a pre-PCP-26244 box it also moves the existing keycloak objects off postgres.
         _pg_pod=$(kubectl get pod -n ${CP_EXT_NAMESPACE} -l app.kubernetes.io/name=postgresql -o jsonpath='{.items[0].metadata.name}')
         if [[ -n "${_pg_pod}" ]]; then
-          kubectl exec -n ${CP_EXT_NAMESPACE} "${_pg_pod}" -- env PGPASSWORD="${CP_KEYCLOAK_DB_PASSWORD}" \
-            psql -U postgres -tc "SELECT 1 FROM pg_database WHERE datname='keycloak'" | grep -q 1 \
-          || kubectl exec -n ${CP_EXT_NAMESPACE} "${_pg_pod}" -- env PGPASSWORD="${CP_KEYCLOAK_DB_PASSWORD}" \
-            psql -U postgres -c "CREATE DATABASE keycloak"
+          { kubectl get secret -n ${CP_EXT_NAMESPACE} keycloak-credentials -o jsonpath='{.data.db-password}' | base64 -d; printf '\n'
+            cat <<'KCSQL'
+        \getenv pw PW
+        SET log_statement = 'none';
+        SELECT set_config('pgaudit.log', 'none', false) FROM pg_settings WHERE name = 'pgaudit.log';
+        SELECT format('CREATE ROLE keycloak LOGIN PASSWORD %L', :'pw') WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'keycloak')\gexec
+        SELECT format('ALTER ROLE keycloak LOGIN PASSWORD %L', :'pw')\gexec
+        SELECT 'CREATE DATABASE keycloak OWNER keycloak' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'keycloak')\gexec
+        ALTER DATABASE keycloak OWNER TO keycloak;
+        \c keycloak
+        SET log_statement = 'none';
+        ALTER SCHEMA public OWNER TO keycloak;
+        SELECT format('ALTER %s public.%I OWNER TO keycloak', CASE c.relkind WHEN 'S' THEN 'SEQUENCE' WHEN 'v' THEN 'VIEW' ELSE 'TABLE' END, c.relname)
+          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'S', 'v') AND pg_get_userbyid(c.relowner) <> 'keycloak'\gexec
+        KCSQL
+          } | kubectl exec -i -n ${CP_EXT_NAMESPACE} "${_pg_pod}" -- sh -c \
+            'IFS= read -r PW; export PW; PGPASSWORD="$POSTGRES_PASSWORD" psql -U postgres -v ON_ERROR_STOP=1 -q >/dev/null'
         else
-          echo "WARN: no postgresql pod found in ${CP_EXT_NAMESPACE}; expecting ${CP_KEYCLOAK_DB_HOST} reachable with a 'keycloak' database"
+          echo "WARN: no postgresql pod found in ${CP_EXT_NAMESPACE}; expecting ${CP_KEYCLOAK_DB_HOST} reachable with a 'keycloak' role and database"
         fi
         cat > mcp-inbound-realm.json <<'KCREALM'
         {
@@ -1661,6 +2028,7 @@ helmCharts:
           "displayName": "MCP Inbound OAuth (test)",
           "sslRequired": "none",
           "loginWithEmailAllowed": true,
+          "verifyEmail": true,
           "registrationAllowed": false,
           "clients": [
             {
@@ -1713,16 +2081,40 @@ helmCharts:
         kubectl wait --for=condition=ready pod -l app=keycloak -n ${CP_EXT_NAMESPACE} --timeout=300s || true
         _kcpod=$(kubectl get pod -n ${CP_EXT_NAMESPACE} -l app=keycloak -o jsonpath='{.items[0].metadata.name}')
         if [[ -z "${_kcpod}" ]]; then echo "ERROR: keycloak pod not found"; exit 1; fi
-        kubectl exec -n ${CP_EXT_NAMESPACE} "${_kcpod}" -- env KC_PW="${CP_KEYCLOAK_ADMIN_PASSWORD}" sh -c \
-          '/opt/keycloak/bin/kcadm.sh config credentials --server http://localhost:8080 --realm master --user admin --password "$KC_PW" >/dev/null 2>&1'
+        # the admin password is the pod's own env (secretKeyRef, PCP-26244), never passed in from the recipe,
+        # and handed to kcadm through KC_CLI_PASSWORD (env), never --password, so it is not in any argv.
+        # The kcadm session lives in /tmp/kcadm.config (kcadm() below appends --config after the
+        # subcommand, in one place): on OpenShift the pod runs under a random UID with a read-only HOME, where kcadm cannot write ~/.keycloak/kcadm.config.
+        # The file holds the session token, so it is removed on every exit.
+        # kcadm_stdin is the same call with the pod's stdin attached (-i), for "-f -" input.
+        kcadm() { kubectl exec ${_kc_i:-} -n ${CP_EXT_NAMESPACE} "${_kcpod}" -- /opt/keycloak/bin/kcadm.sh "$@" --config /tmp/kcadm.config; }
+        kcadm_stdin() { _kc_i=-i kcadm "$@"; }
+        trap 'kubectl exec -n ${CP_EXT_NAMESPACE} "${_kcpod}" -- rm -f /tmp/kcadm.config || true' EXIT
+        # A Ready pod may not accept the admin login yet: retry up to 12 x 5 s. This postDeploy hook runs with
+        # ignoreErrors: true (the CP deploy must stay green), so "exit 1" below is NOT seen by the pipeline; the
+        # final failure is made visible by a grep-able ERROR line (KCADM_LOGIN_FAILED) and the step stops there
+        # (every later kcadm call would fail the same way and be skipped silently).
+        _kclogin=0
+        for _try in $(seq 1 12); do
+          if kubectl exec -n ${CP_EXT_NAMESPACE} "${_kcpod}" -- sh -c \
+            'KC_CLI_PASSWORD="$KC_BOOTSTRAP_ADMIN_PASSWORD" /opt/keycloak/bin/kcadm.sh config credentials --config /tmp/kcadm.config --server http://localhost:8080 --realm master --user admin >/dev/null'; then
+            _kclogin=1; break
+          fi
+          echo "kcadm login attempt ${_try}/12 failed; retrying in 5s"
+          sleep 5
+        done
+        if [[ "${_kclogin}" != "1" ]]; then
+          echo "ERROR: KCADM_LOGIN_FAILED kcadm login to keycloak failed after 12 attempts (see above); open DCR, 'basic' audience mapper and user profile NOT applied"
+          exit 1
+        fi
         # Re-fetch and delete until none remain (a single kcadm delete can transiently return non-zero,
         # which would otherwise leave a policy behind and keep rejecting scoped DCR).
         for _pass in 1 2 3; do
-          _polids=$(kubectl exec -n ${CP_EXT_NAMESPACE} "${_kcpod}" -- /opt/keycloak/bin/kcadm.sh get components -r mcp-inbound 2>/dev/null \
+          _polids=$(kcadm get components -r mcp-inbound \
             | yq -p=json '.[] | select(.providerType == "org.keycloak.services.clientregistration.policy.ClientRegistrationPolicy" and .subType == "anonymous") | .id')
           [[ -z "${_polids}" ]] && break
           for _id in ${_polids}; do
-            kubectl exec -n ${CP_EXT_NAMESPACE} "${_kcpod}" -- /opt/keycloak/bin/kcadm.sh delete components/${_id} -r mcp-inbound 2>/dev/null || true
+            kcadm delete components/${_id} -r mcp-inbound 2>/dev/null || true
             echo "open DCR: removed anonymous client-registration policy ${_id}"
           done
         done
@@ -1731,18 +2123,32 @@ helmCharts:
         # clients that send an explicit scope/grant config in the registration request, which do NOT
         # inherit the realm default client scopes (only "basic"). This covers static, bare-DCR, and
         # scoped-DCR clients alike. Idempotent. Test envs only.
-        _basicid=$(kubectl exec -n ${CP_EXT_NAMESPACE} "${_kcpod}" -- /opt/keycloak/bin/kcadm.sh get client-scopes -r mcp-inbound --fields id,name --format csv --noquotes 2>/dev/null | awk -F, '$2=="basic"{print $1}')
+        _basicid=$(kcadm get client-scopes -r mcp-inbound --fields id,name --format csv --noquotes | awk -F, '$2=="basic"{print $1}')
         if [[ -z "${_basicid}" ]]; then
           echo "WARN: 'basic' client scope not found; clients may not receive aud=mcp-inbound-vs"
-        elif kubectl exec -n ${CP_EXT_NAMESPACE} "${_kcpod}" -- /opt/keycloak/bin/kcadm.sh get client-scopes/${_basicid}/protocol-mappers/models -r mcp-inbound 2>/dev/null | grep -q mcp-inbound-vs-audience; then
+        elif kcadm get client-scopes/${_basicid}/protocol-mappers/models -r mcp-inbound | grep -q mcp-inbound-vs-audience; then
           echo "open DCR: aud=mcp-inbound-vs mapper already present on the 'basic' client scope"
         else
-          kubectl exec -n ${CP_EXT_NAMESPACE} "${_kcpod}" -- /opt/keycloak/bin/kcadm.sh create client-scopes/${_basicid}/protocol-mappers/models -r mcp-inbound \
+          kcadm create client-scopes/${_basicid}/protocol-mappers/models -r mcp-inbound \
             -s name=mcp-inbound-vs-audience -s protocol=openid-connect -s protocolMapper=oidc-audience-mapper \
-            -s 'config."included.custom.audience"=mcp-inbound-vs' -s 'config."access.token.claim"=true' -s 'config."id.token.claim"=false' 2>/dev/null \
+            -s 'config."included.custom.audience"=mcp-inbound-vs' -s 'config."access.token.claim"=true' -s 'config."id.token.claim"=false' \
             && echo "open DCR: added aud=mcp-inbound-vs mapper to the 'basic' client scope (all clients incl. DCR get the audience)"
         fi
         echo "  anonymous (scoped) registration at: https://${CP_KEYCLOAK_HOST}/realms/mcp-inbound/clients-registrations/openid-connect"
+        # PCP-26368: model the safe setup. A user must not be able to change their own email (identity checks
+        # key on it), so in the declarative user profile only "admin" may edit the email attribute; users keep
+        # view. verifyEmail is set in the realm JSON above. Idempotent; read back and reported.
+        _prof=$(kcadm get users/profile -r mcp-inbound)
+        if [[ -z "${_prof}" ]]; then
+          echo "WARN: could not read the mcp-inbound user profile; email may still be user-editable"
+        else
+          printf '%s' "${_prof}" | yq -p=json -o=json '(.attributes[] | select(.name == "email") | .permissions.edit) = ["admin"]' \
+            | kcadm_stdin update users/profile -r mcp-inbound -f - >/dev/null || true
+          _edit=$(kcadm get users/profile -r mcp-inbound \
+            | yq -p=json '.attributes[] | select(.name == "email") | .permissions.edit | join(",")')
+          if [[ "${_edit}" == "admin" ]]; then echo "user profile: email is admin-editable only (read-only for users)"
+          else echo "WARN: email edit permissions are '${_edit}', expected 'admin'"; fi
+        fi
   flags:
     createNamespace: true
     timeout: 1h
@@ -1764,14 +2170,62 @@ helmCharts:
         persistence:
           enabled: ${CP_MCP_HUB_PERSISTENCE}
           storageClassName: "${CP_STORAGE_CLASS}"
+        # PCP-24947 - the MCP Hub UI feature gates, so a flag combination is part of the
+        # recipe instead of a post-install `helm upgrade --set` someone has to remember.
+        # Values come from meta.guiEnv (see the block up top); they default to the chart's
+        # own defaults, and the chart renders each env var only when the value is truthy,
+        # so a recipe that sets none of them produces the same pod spec as before.
+        # Keys unknown to an older tibco-cp-mcp-hub are ignored by helm, so this block is
+        # also safe against the ~1.17 default pin above.
+        backend:
+          enableStandaloneGateway: ${CP_MCP_HUB_ENABLE_STANDALONE_GATEWAY}
+          enableEngineDriverDispatch: ${CP_MCP_HUB_ENABLE_ENGINE_DRIVER_DISPATCH}
+          enableVsGatewayTokens: ${CP_MCP_HUB_ENABLE_VS_GATEWAY_TOKENS}
+          enableConnectGateway: ${CP_MCP_HUB_ENABLE_CONNECT_GATEWAY}
+          dialHome:
+            enabled: ${CP_MCP_HUB_DIALHOME_ENABLED}
+            hubUrl: "${CP_MCP_HUB_DIALHOME_HUB_URL}"
+            gatewayChartRepo: "${CP_MCP_HUB_DIALHOME_GATEWAY_CHART_REPO}"
+            gatewayChartVersion: "${CP_MCP_HUB_DIALHOME_GATEWAY_CHART_VERSION}"
+            agentImageTag: "${CP_MCP_HUB_DIALHOME_AGENT_IMAGE_TAG}"
+            agentImagePullSecret: "${CP_MCP_HUB_DIALHOME_AGENT_IMAGE_PULL_SECRET}"
+            containerRegistryUrl: "${CP_MCP_HUB_DIALHOME_CONTAINER_REGISTRY_URL}"
+            containerRegistryRepository: "${CP_MCP_HUB_DIALHOME_CONTAINER_REGISTRY_REPOSITORY}"
       global:
         external:
+          # The CONTROL PLANE's engine -- the same key and the same variable tibco-cp-base is
+          # given above. Helm shares no `global` between releases, so base receiving it does
+          # nothing for this one. It arms the Hub chart's render-time agreement guard, which
+          # reads this path with an empty default and SKIPS itself entirely while it is absent.
+          db_type: ${CP_DB_ENGINE}
           dnsDomain: ${CP_SERVICE_DNS_DOMAIN}
           storage:
             pvcName: ${CP_STORAGE_PVC_NAME}
+          # The CP mode on oracle, disable on postgres (see CP_MCP_HUB_DB_SSL_MODE). Quoted, so
+          # it always reaches the chart as a string: unquoted, an empty value is YAML null,
+          # which helm treats as unset and so as a silent disable.
+          db_ssl_mode: "${CP_MCP_HUB_DB_SSL_MODE}"
         tibco:
           enableResourceConstraints: ${CP_GLOBAL_ENABLE_RESOURCE_CONSTRAINTS}
           controlPlaneInstanceId: ${CP_INSTANCE_ID}
+          # The CA for a verify-full DB connection: on oracle the same Secret tibco-cp-base is
+          # given, on postgres the chart defaults (see CP_MCP_HUB_DB_SSL_ROOT_CERT_SECRET_NAME).
+          db_ssl_root_cert_secretname: "${CP_MCP_HUB_DB_SSL_ROOT_CERT_SECRET_NAME}"
+          db_ssl_root_cert_filename: "${CP_MCP_HUB_DB_SSL_ROOT_CERT_FILENAME}"
+          # The MCP HUB's OWN engine. This is what selects the arm in the Hub Deployment's
+          # database environment, in the pre-install schema Job and in its scripts location.
+          # The chart keeps it independent of the Control Plane engine by design (a sqlite Hub
+          # beside a postgres CP is supported), so it is not derived and has to be stated.
+          # Feeding both keys from the one variable is what makes them unable to disagree.
+          #
+          # DO NOT add manageDbSchema here for parity with tibco-cp-base / tibco-cp-hawk /
+          # tibco-cp-ai-agent. Measured: setting it false drops the Hub's db-setup Job while
+          # leaving the check-sql-schema-version initContainer, which is gated on the engine
+          # instead -- the thing that advances the schema goes away, the thing that checks it
+          # stays, and the Hub never leaves Init. The chart's own values.yaml says so.
+          mcpHub:
+            db:
+              type: ${CP_DB_ENGINE}
           serviceAccount: ${CP_INSTANCE_ID}-sa
           logging:
             fluentbit:
@@ -1826,6 +2280,42 @@ helmCharts:
     names:
       - ${CP_CLUSTER_NAME}
   releaseName: tibco-cp-mft
+  namespace: ${CP_NAMESPACE}
+  flags:
+    wait: true
+    timeout: 1h
+    createNamespace: ${CP_CREATE_NAMESPACE}
+- name: tibco-cp-bpm
+  version: ${CP_PLATFORM_BPM_VERSION}
+  condition: ${CP_INSTALL_PLATFORM_BPM}
+  repo:
+    helm:
+      url: ${CP_CHART_REPO}
+      username: "${CP_CHART_REPO_USER_NAME}"
+      password: "${CP_CHART_REPO_TOKEN}"
+  values:
+    keepPrevious: false
+    content: |
+      global:
+        external:
+          storage:
+            pvcName: "${CP_STORAGE_PVC_NAME}"
+        tibco:
+          enableResourceConstraints: ${CP_GLOBAL_ENABLE_RESOURCE_CONSTRAINTS}
+          logging:
+            fluentbit:
+              enabled: ${CP_LOG_ENABLE}
+          containerRegistry:
+            url: ${CP_CONTAINER_REGISTRY}
+            password: "${CP_CONTAINER_REGISTRY_PASSWORD}"
+            username: "${CP_CONTAINER_REGISTRY_USERNAME}"
+            repository: "${CP_CONTAINER_REGISTRY_REPOSITORY}"
+          controlPlaneInstanceId: ${CP_INSTANCE_ID}
+          serviceAccount: ${CP_INSTANCE_ID}-sa
+  cluster:
+    names:
+      - ${CP_CLUSTER_NAME}
+  releaseName: tibco-cp-bpm
   namespace: ${CP_NAMESPACE}
   flags:
     wait: true

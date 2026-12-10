@@ -54,13 +54,60 @@ ACTIVATION_DIALOG_SUBMIT_TIMEOUT = 30000
 # The 'the license is linked' text, shared by the entry check, the final check and the
 # cleanup re-check so all three judge success by exactly the same thing.
 ACTIVATION_LINKED_TEXT = re.compile(r"Currently linked to the|View License", re.IGNORECASE)
+# An enabled activation-type radio. pcp-radio renders a UXPL .pl-form-field--radio-button up
+# to CP 1.21 and a Fresco tibco-radiobutton from 1.22; both wrap the input and its <label>.
+ACTIVATION_RADIO_ENABLED = ":is(.pl-form-field--radio-button, tibco-radiobutton):has(input:not([disabled]))"
+# The Global 'Upload' option opens either the UXPL 'Add New License File' dialog
+# (.license-file-drop-zone) or the Fresco 'In Product License Activation' wizard
+# (add-license-modal). The wizard parses the file on selection, PUTs it on its 'Upload'
+# button, then moves to an optional 'Configure alert' page whose 'Done' closes it.
+LICENSE_WIZARD_UPLOADER = "[data-testid='add-license-modal-uploader']"
+LICENSE_DIALOG = f"{LICENSE_WIZARD_UPLOADER}, .license-file-drop-zone"
+LICENSE_WIZARD_DETAILS = "[data-testid='add-license-modal-details-card']"
+LICENSE_WIZARD_ERROR = "[data-testid='add-license-modal-error-toast']"
+LICENSE_WIZARD_UPLOAD = "[data-testid='add-license-modal-next-button'] button"
+LICENSE_WIZARD_DONE = "[data-testid='add-license-modal-submit-button'] button"
+LICENSE_WIZARD_CANCEL = "[data-testid='add-license-modal-cancel-button'] button"
+# A failed upload PUT is reported in the wizard's top-right toast, not in the inline error,
+# and the toast closes itself after 5 s.
+LICENSE_WIZARD_SERVER_ERROR = "[data-testid='add-license-modal-toast'] .p-toast-message"
+# PrimeNG appends the wizard dialog to body inside its own mask, apart from the
+# add-license-modal host, so the mask is what tells whether the wizard is still open.
+LICENSE_WIZARD_MASK = ".p-dialog-mask:has([data-testid='add-license-modal-cancel-button'])"
+# Rail item ids per left-submenu label, so callers keep the labels both builds share.
+# "Resources" is the master landing of the "Data Plane configuration" header button.
+DP_RAIL_PATHS = {
+    "Activation": ("configuration-menu-item", "activation-menu-link"),
+    "Observability": ("configuration-menu-item", "observability-menu-item", "observability-item-configuration"),
+    "Resources": ("configuration-menu-item", "resources-menu-item", "resources-item-instances"),
+}
+DP_RAIL_OBSERVABILITY_CHILDREN = {
+    "Logs": "observability-item-logs",
+    "Metrics": "observability-item-metrics",
+    "Traces": "observability-item-traces",
+}
 
 class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
     def __init__(self, page):
         super().__init__(page)
 
+    @staticmethod
+    def dp_rail_path(sub_menu_name, child_menu_name=""):
+        if sub_menu_name not in DP_RAIL_PATHS:
+            raise ValueError(f"No data plane rail item for side menu '{sub_menu_name}'")
+        path = DP_RAIL_PATHS[sub_menu_name]
+        if not child_menu_name:
+            return path
+        if sub_menu_name != "Observability" or child_menu_name not in DP_RAIL_OBSERVABILITY_CHILDREN:
+            raise ValueError(f"No data plane rail item for side menu '{sub_menu_name}' -> '{child_menu_name}'")
+        return path[:-1] + (DP_RAIL_OBSERVABILITY_CHILDREN[child_menu_name],)
+
     def goto_dataplane_config(self):
         ColorLogger.info(f"Going to Data plane Configuration page...")
+        if self.detect_dp_shell_ui():
+            self.goto_dp_rail_item(*self.dp_rail_path("Resources"))
+            self.page.wait_for_timeout(500)
+            return
         self.page.locator("button", has_text="Data Plane configuration").wait_for(state="visible")
         self.page.locator("button", has_text="Data Plane configuration").click()
         print("Clicked 'Data Plane configuration' button")
@@ -68,6 +115,10 @@ class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
 
     def goto_dataplane_config_sub_menu(self, sub_menu_name, child_menu_name=""):
         ColorLogger.info(f"Going to Data plane config -> '{sub_menu_name}' side menu")
+        if self.detect_dp_shell_ui():
+            self.goto_dp_rail_item(*self.dp_rail_path(sub_menu_name, child_menu_name))
+            self.page.wait_for_timeout(500)
+            return
         self.page.locator("#left-sub-menu .menu-item-text", has_text=sub_menu_name).click()
         print(f"Clicked '{sub_menu_name}' left side menu")
         if child_menu_name:
@@ -442,8 +493,16 @@ class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
             print(f"Fill {query_service_type} User: {username}")
         if password != "":
             self.page.fill("#password-input", password)
-            print(f"Fill {query_service_type} Password: {password}")
+            print(f"Fill {query_service_type} Password: ***")
     
+    def _goto_resources_menu(self):
+        if self.detect_dp_shell_ui():
+            self.goto_dp_rail_item(*self.dp_rail_path("Resources"))
+        else:
+            self.page.locator("#resources-menu-item .menu-item-text", has_text="Resources").wait_for(state="visible")
+            self.page.locator("#resources-menu-item .menu-item-text", has_text="Resources").click()
+        print("Clicked 'Resources' left side menu")
+
     def dp_config_resources_storage(self, dp_name):
         resource_name = ENV.TP_AUTO_STORAGE_CLASS
         if ReportYaml.get_dataplane_info(dp_name, "storage") == "true":
@@ -451,9 +510,7 @@ class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
             return
 
         ColorLogger.info("Config Data Plane Resources Storage...")
-        self.page.locator("#resources-menu-item .menu-item-text", has_text="Resources").wait_for(state="visible")
-        self.page.locator("#resources-menu-item .menu-item-text", has_text="Resources").click()
-        print("Clicked 'Resources' left side menu")
+        self._goto_resources_menu()
         print(f"Resource Name: {resource_name}")
         self.page.wait_for_timeout(5000)
 
@@ -511,9 +568,7 @@ class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
             ColorLogger.success(f"In {ENV.TP_AUTO_REPORT_YAML_FILE} file, ingress '{resource_name}' is already created in DataPlane '{dp_name}'.")
             return
         ColorLogger.info("Config Data Plane Resources Ingress...")
-        self.page.locator("#resources-menu-item .menu-item-text", has_text="Resources").wait_for(state="visible")
-        self.page.locator("#resources-menu-item .menu-item-text", has_text="Resources").click()
-        print("Clicked 'Resources' left side menu")
+        self._goto_resources_menu()
         self.page.wait_for_timeout(5000)
 
         # CP 1.18+ renamed "Ingress Controller" to "Route Resource".
@@ -582,8 +637,10 @@ class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
                 self.page.locator("label[for='ingress-radio-button']").click()
                 print("Selected 'Ingress' radio button")
             # Select ingress controller type (e.g. Traefik) from dropdown
-            dropdown_selector = '#ingressController-dropdown input, #ingress-controller-dropdown input'
-            option_selector = '#ingressController-dropdown .pl-select__dropdown li, #ingress-controller-dropdown .pl-select__dropdown li'
+            # tibco-select puts the dropdown id on the PrimeNG combobox span, and PrimeNG renders
+            # the options in an overlay appended to body, outside the dropdown.
+            dropdown_selector = '#ingressController-dropdown input, #ingress-controller-dropdown input, span[role=combobox]#ingressController-dropdown'
+            option_selector = '#ingressController-dropdown .pl-select__dropdown li, #ingress-controller-dropdown .pl-select__dropdown li, li.p-select-option'
             self.page.locator(dropdown_selector).first.click()
             print("Clicked 'Ingress Controller' dropdown")
             self.page.locator(option_selector, has_text=ingress_controller).first.wait_for(state="visible")
@@ -598,8 +655,7 @@ class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
             self.page.fill('#fqdn-input', fqdn)
             print(f"Filled FQDN: {fqdn}")
             # Save button — try both old and new IDs
-            save_btn = self.page.locator("#save-ingress-configuration, #save-route-resource-configuration, .pl-modal button.pl-button--primary", has_text=re.compile(r"Add|Save")).first
-            Util.click_button_until_enabled(self.page, save_btn)
+            Util.click_button_until_enabled(self.page, self.page.locator("#save-ingress-configuration, #save-route-resource-configuration, .pl-modal button.pl-button--primary, .pl-modal--open .pl-modal__footer tibco-button button", has_text=re.compile(r"Add|Save")).first)
             print("Clicked 'Add' button in 'Add Route Resource' dialog")
         else:
             # Legacy "Add Ingress Controller" dialog
@@ -634,9 +690,7 @@ class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
             ColorLogger.success(f"In {ENV.TP_AUTO_REPORT_YAML_FILE} file, gateway '{resource_name}' is already created in DataPlane '{dp_name}'.")
             return
         ColorLogger.info("Config Data Plane Resources GatewayAPI...")
-        self.page.locator("#resources-menu-item .menu-item-text", has_text="Resources").wait_for(state="visible")
-        self.page.locator("#resources-menu-item .menu-item-text", has_text="Resources").click()
-        print("Clicked 'Resources' left side menu")
+        self._goto_resources_menu()
         self.page.wait_for_timeout(5000)
 
         # Detect which CP version's UI is rendered. CP 1.17 has the legacy `.gateway-api`
@@ -796,9 +850,8 @@ class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
         # Pick the controller from the gateway-specific dropdown (Nginx / GKE / Istio / Traefik / NetScaler / Other Gateway API Controller)
         modal.locator("#gatewayController-dropdown").click(force=True)
         self.page.wait_for_timeout(800)
-        option = self.page.locator(".pl-select__dropdown li", has_text=gateway_controller).first
-        option.wait_for(state="visible")
-        option.click()
+        self.page.locator(".pl-select__dropdown li, li.p-select-option", has_text=gateway_controller).first.wait_for(state="visible")
+        self.page.locator(".pl-select__dropdown li, li.p-select-option", has_text=gateway_controller).first.click()
         print(f"Selected '{gateway_controller}' in Gateway Controller dropdown")
 
         # CP 1.18 input IDs all carry the `-input` suffix and dropped the `description` field.
@@ -815,16 +868,19 @@ class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
             print(f"Filled Section Name: {gateway_section_name}")
 
         # CP 1.18 Save button has no id — class + text match.
-        save_btn = modal.locator(".pl-modal__footer button.pl-button--primary", has_text="Add Route Resource")
-        Util.click_button_until_enabled(self.page, save_btn)
+        Util.click_button_until_enabled(self.page, modal.locator(".pl-modal__footer button.pl-button--primary, .pl-modal__footer tibco-button button", has_text="Add Route Resource").first)
         print("Clicked 'Add Route Resource' button in dialog")
 
     def dp_config_activation(self, dp_name, use_global = False):
-        activation_menu_item = self.page.locator(".menu-item-list .menu-item-text", has_text="Activation")
-        if not Util.check_dom_visibility(self.page, activation_menu_item, 3, 6):
-            ColorLogger.warning("Activation menu item is not visible, skip config Activation Service.")
-            return
-        activation_menu_item.click()
+        if self.detect_dp_shell_ui():
+            if not self.goto_dp_rail_item(*self.dp_rail_path("Activation"), required=False):
+                ColorLogger.warning("Activation menu item is not available, skip config Activation Service.")
+                return
+        else:
+            if not Util.check_dom_visibility(self.page, self.page.locator(".menu-item-list .menu-item-text", has_text="Activation"), 3, 6):
+                ColorLogger.warning("Activation menu item is not visible, skip config Activation Service.")
+                return
+            self.page.locator(".menu-item-list .menu-item-text", has_text="Activation").click()
         print("Clicked 'Activation' left side menu")
 
         if use_global:
@@ -1001,6 +1057,80 @@ class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
             ColorLogger.warning(f"Could not fill {description}, it never became editable.")
             return False
 
+    def _upload_license_in_wizard(self, activation_file_path):
+        """Upload the license through the 'In Product License Activation' wizard.
+
+        Returns '' once the wizard has taken the file and closed, else the reason it did
+        not. The wizard and its mask are gone on every exit, a raise included: it is a
+        PrimeNG dialog, which the Pulse-only close walk in _close_activation_modal()
+        cannot see.
+        """
+        try:
+            return self._submit_license_wizard(activation_file_path)
+        finally:
+            self._close_license_wizard()
+
+    def _submit_license_wizard(self, activation_file_path):
+        try:
+            self.page.locator(f"{LICENSE_WIZARD_UPLOADER} input[type='file']").first.set_input_files(
+                activation_file_path, timeout=ACTIVATION_DIALOG_CLICK_TIMEOUT)
+        except PlaywrightTimeoutError:
+            return "The license wizard did not take the file."
+        print(f"Selected file: {activation_file_path}")
+        if not Util.check_dom_visibility(self.page, self.page.locator(f"{LICENSE_WIZARD_DETAILS}, {LICENSE_WIZARD_ERROR}").first, 3, 30):
+            return "The license wizard never showed the parsed license or an error."
+        error_text = self._license_wizard_error()
+        if error_text:
+            return f"The license wizard rejected the file: '{error_text}'."
+        if not self._click_activation_control(LICENSE_WIZARD_UPLOAD, "'Upload' button in 'In Product License Activation' wizard"):
+            return "The 'Upload' button in the license wizard could not be clicked."
+        # Polled every second: the server error toast is gone 5 s after it shows.
+        if not Util.check_dom_visibility(
+                self.page, self.page.locator(f"{LICENSE_WIZARD_DONE}, {LICENSE_WIZARD_SERVER_ERROR}, {LICENSE_WIZARD_ERROR}").first, 1, 30):
+            return "The license wizard never reached its 'Configure alert' page after 'Upload'."
+        error_text = self._license_wizard_error()
+        if error_text:
+            return f"The license wizard could not upload the file: '{error_text}'."
+        if not self._click_activation_control(LICENSE_WIZARD_DONE, "'Done' button in 'In Product License Activation' wizard"):
+            return "The 'Done' button in the license wizard could not be clicked."
+        if not self._license_wizard_closed():
+            # 'Done' reads 'Save' and keeps the wizard open when the subscription already
+            # has a license alert rule, which needs a receiver this step does not pick.
+            return "The license wizard stayed open after 'Done'."
+        return ""
+
+    def _license_wizard_error(self):
+        """The server error toast or the inline error of the wizard, '' when neither shows."""
+        for selector in (LICENSE_WIZARD_SERVER_ERROR, LICENSE_WIZARD_ERROR):
+            if self.page.locator(selector).first.is_visible():
+                return self._safe_activation_text(self._activation_modal_text(selector)) or "no message shown"
+        return ""
+
+    def _license_wizard_closed(self):
+        try:
+            self.page.locator(LICENSE_WIZARD_MASK).wait_for(state="hidden", timeout=ACTIVATION_DIALOG_CLICK_TIMEOUT)
+            return True
+        except PlaywrightTimeoutError:
+            return False
+
+    def _close_license_wizard(self):
+        """Cancel a wizard that is still open and wait for its mask to go.
+
+        Runs from a finally block, so it swallows everything it can hit, for the same
+        reason as _close_activation_modal().
+        """
+        try:
+            if not self.page.locator(LICENSE_WIZARD_MASK).first.is_visible():
+                return
+            Util.screenshot_page(self.page, "dp_config_activation_license_wizard.png")
+            if not self._click_activation_control(LICENSE_WIZARD_CANCEL, "'Cancel' button in 'In Product License Activation' wizard"):
+                self.page.keyboard.press("Escape")
+            if not self._license_wizard_closed():
+                Util.warning_screenshot("The license wizard is still open after 'Cancel'.", self.page,
+                                        "dp_config_activation_license_wizard-cleanup.png")
+        except Exception as e:
+            ColorLogger.warning(f"Failed to close the license wizard: {str(e)}")
+
     def dp_config_activation_url(self, dp_name, use_global = False):
         activation_url = ENV.TP_ACTIVATION_URL
         # If not using global activation URL and activation URL is empty, skip config as there is no URL to configure
@@ -1143,25 +1273,107 @@ class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
                                          self.page.locator(".activation-server-url", has_text=activation_url))
 
     def select_in_product_activation(self):
+        return self._select_activation_radio("In-Product Activation (Recommended)")
+
+    def _select_activation_radio(self, label_text):
+        """Select an enabled activation-type radio by its label. False when it cannot be selected.
+
+        A blocked click is reported, never raised, like _click_activation_control(): the
+        callers fall back to the API or skip, and the Data Plane setup goes on.
+        """
         # global level and dp level are using different label "for" value, so just check by label text
-        label_dom = self.page.locator(".pl-form-field--radio-button:has(input:not([disabled]))").locator("label", has_text="In-Product Activation (Recommended)")
-        if label_dom.is_visible():
-            label_dom.click()
-            print("Selected 'In-Product Activation (Recommended)' option")
-            return True
-        else:
+        if not self.page.locator(ACTIVATION_RADIO_ENABLED).locator("label", has_text=label_text).is_visible():
+            return False
+        try:
+            self.page.locator(ACTIVATION_RADIO_ENABLED).locator("label", has_text=label_text).click(timeout=ACTIVATION_DIALOG_CLICK_TIMEOUT)
+        except PlaywrightTimeoutError:
+            ColorLogger.warning(f"Could not click the '{label_text}' option, it never became clickable.")
+            return False
+        print(f"Selected '{label_text}' option")
+        return True
+
+
+    def upload_activation_via_api(self, dp_name, use_global, dp_id=None):
+        """Upload the activation licence through the CP REST API.
+
+        Fallback for when the In-Product Activation radio cannot be driven. The licence must
+        not depend on one UI control when a working uploader already exists in this codebase
+        (`api_object.resources.LicenseApi`), which is what the CLI path has always used:
+        `page_cli.py` Step 3 -> PUT /cp/api/v1/subscription/license.
+
+        Returns True only if the upload actually succeeded.
+        """
+        # Imported here rather than at module scope: api_object pulls in the CP API client,
+        # and po_dp_config is imported by page objects that never touch the API. A top-level
+        # import would make every UI-only run pay for it, and would add an import cycle.
+        from api_object.api_auth import ApiAuth
+        from api_object.resources import LicenseApi
+
+        file_path = Helper.get_file_fullpath_in_upload_folder(ENV.TP_ACTIVATION_FILENAME)
+        if not os.path.isfile(file_path):
+            ColorLogger.warning(f"No activation file at '{file_path}'; cannot upload via API.")
             return False
 
+        token = os.environ.get("TIBCOP_CLI_OAUTH_TOKEN") or Helper.get_auto_token()
+        cp_url = os.environ.get("TIBCOP_CLI_CPURL", "").rstrip("/") or (ApiAuth.get_subscription_url() or "").rstrip("/")
+        # ⚠️ Say WHICH prerequisite is missing. "upload failed" sends the reader to the CP;
+        # "no token" and "no cp_url" send them to the two places that actually differ.
+        if not token:
+            ColorLogger.warning("Activation API upload skipped: no CP token could be resolved.")
+            return False
+        if not cp_url:
+            ColorLogger.warning("Activation API upload skipped: no cp_url could be resolved.")
+            return False
+
+        # ⚠️ use_global=True is the DP-LEVEL case (a DP linking to the Global licence);
+        # use_global=False is the Global level itself. The names read backwards, which is most
+        # of why this was missed: the DP-level branch called this WITHOUT a dp_id, so the scope
+        # below silently came out SUBSCRIPTION and the `dp_id` parameter was dead code.
+        #
+        # Measured on ins-syan-a75-lic, 2026-10-06 — the fallback fired and the box still came
+        # up unlicensed:
+        #     [SUCCESS] Uploaded activation file via API (SUBSCRIPTION) for Data Plane 'k8s-auto-dp1'.
+        # A SUBSCRIPTION-scope licence is NOT pushed to a data plane that registered before it
+        # existed (the alpha68 incident). The DATAPLANE-scope upload is the one that creates
+        # `cp-license-file-secret`, i.e. the one that lets BW/Flogo start at all; without it the
+        # engine fails its entitlement check (TIBCO_FLOGO_CCS) and the app crash-loops.
+        if use_global and dp_id is None:
+            try:
+                from api_object.client import ConsoleApiClient
+                dp_id = ConsoleApiClient.from_auto_token(base_url=cp_url).resolve_dataplane_id(dp_name)
+            except Exception as e:                                             # noqa: BLE001
+                # Reported, NOT downgraded to a subscription upload. A useless upload that logs
+                # SUCCESS is worse than a failure: it reproduces the original bug while telling
+                # the reader everything worked, and sends them to the CP instead of to here.
+                ColorLogger.warning(
+                    f"Activation API upload skipped: could not resolve the DataPlane id for "
+                    f"'{dp_name}' ({e}). A SUBSCRIPTION-scope upload does not licence a data "
+                    f"plane, so this is reported as a failure rather than uploaded to the wrong scope."
+                )
+                return False
+
+        scope = f"DataPlane {dp_id}" if dp_id else "SUBSCRIPTION"
+        ColorLogger.info(f"In-Product Activation UI unavailable; uploading activation file via API ({scope})...")
+        result = LicenseApi(cp_url, token).upload_license_file(file_path, dp_id=dp_id)
+        if result is None:
+            ColorLogger.warning(f"Activation API upload to {scope} FAILED for Data Plane '{dp_name}'.")
+            return False
+
+        ColorLogger.success(f"Uploaded activation file via API ({scope}) for Data Plane '{dp_name}'.")
+        # ⚠️ CRITICAL: this value is a CONTRACT with the DP-level step, which reads the GLOBAL
+        # DP's record and accepts ONLY "file" or "server" — anything else falls through to
+        # "No Global activation configured, skipping DP activation link".
+        # The convention keys on use_global, NOT on scope:
+        #     use_global=True  (a DP linking to Global) -> "Global"
+        #     use_global=False (the Global file itself) -> "file"
+        # Writing "Global" at Global level landed the subscription licence and then linked NO DP,
+        # in exactly the scenario this fallback exists to fix. Keep this identical to the UI
+        # path's own recording a few lines below, or the two will drift apart again.
+        ReportYaml.set_dataplane_info(dp_name, "activation", "Global" if use_global else "file")
+        return True
 
     def select_tibco_activation_service(self):
-        # global level and dp level are using different label "for" value, so just check by label text
-        label_dom = self.page.locator(".pl-form-field--radio-button:has(input:not([disabled]))").locator("label", has_text="TIBCO Activation Service")
-        if label_dom.is_visible():
-            label_dom.click()
-            print("Selected 'TIBCO Activation Service' option")
-            return True
-        else:
-            return False
+        return self._select_activation_radio("TIBCO Activation Service")
 
     def dp_config_activation_file(self, dp_name, use_global, activation_file_path):
         # ColorLogger.info(f"Upload Activation File '{ENV.TP_ACTIVATION_FILENAME}' for Global Data Plane...")
@@ -1184,7 +1396,14 @@ class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
             if use_global:
                 # for dp level
                 if not self.select_in_product_activation():
-                    ColorLogger.warning("In-Product Activation option is disabled, skip config Activation.")
+                    # ⚠️ The old message asserted the radio "is disabled". select_in_product_activation()
+                    # never tested that: it only ever asked "is there a visible <label> with this text
+                    # inside an enabled-input UXPL wrapper". It cannot tell disabled from markup-changed
+                    # from not-found, and that wrong assertion sent a whole investigation toward
+                    # entitlements instead of the build path.
+                    ColorLogger.warning("In-Product Activation radio not found in the UI; falling back to the API.")
+                    if not self.upload_activation_via_api(dp_name, use_global):
+                        ColorLogger.warning(f"Activation could not be configured for Data Plane '{dp_name}' by UI or API.")
                     return
                 if self.page.locator(".dp-activation-content__license-file-item-details").is_visible():
                     ColorLogger.success(f"In-Product Activation is already exist for Data Plane '{dp_name}'.")
@@ -1228,7 +1447,9 @@ class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
             else:
                 # for global level
                 if not self.select_in_product_activation():
-                    ColorLogger.warning("In-Product Activation option is disabled, skip config Activation.")
+                    ColorLogger.warning("In-Product Activation radio not found in the UI; falling back to the API.")
+                    if not self.upload_activation_via_api(dp_name, use_global):
+                        ColorLogger.warning(f"Activation could not be configured for Data Plane '{dp_name}' by UI or API.")
                     return
                 ColorLogger.info(f"Upload Activation File '{ENV.TP_ACTIVATION_FILENAME}' for Global Data Plane...")
                 if not Util.check_dom_visibility(self.page, self.page.locator('#add-global-license-file'), 2, 6):
@@ -1253,13 +1474,27 @@ class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
                 # never attached and the run went on with an empty, silently open dialog.
                 # It is probed independently of the 'Upload' option above: a control plane
                 # that shows the dialog without that option still has to get the file.
-                if Util.check_dom_visibility(self.page, self.page.locator('.license-file-drop-zone'), 2, 6):
+                # One probe covers both dialog variants, so neither pays the other's budget.
+                if not Util.check_dom_visibility(self.page, self.page.locator(LICENSE_DIALOG).first, 2, 6):
+                    if not skipped_reason:
+                        # Only when the 'Upload' option was there and clicked: its own absence is
+                        # already reported above, and naming both would blame two separate steps
+                        # for one missing dialog.
+                        skipped_reason = "The 'Add New License File' dialog never appeared, so the file was never attached."
+                elif self.page.locator(LICENSE_WIZARD_UPLOADER).is_visible():
+                    dialog_opened = True
+                    print("Popping up 'In Product License Activation' wizard")
+                    skipped_reason = self._upload_license_in_wizard(activation_file_path)
+                    # The wizard is closed on every outcome, and the Pulse dialog scrape and
+                    # close walk behind this flag would only report on a dialog it is not.
+                    dialog_opened = False
+                else:
                     # Whatever put the dialog there, the file is being attached to it, so
                     # closing it if this goes wrong is now this step's job.
                     dialog_opened = True
                     print("Popping up 'Add New License File' dialog")
 
-                    self.page.locator('input[type="file"]').evaluate("(input) => input.style.display = 'block'")
+                    # PCP-25435: set_input_files() needs no visibility — no page.evaluate() (CSP-unsafe) needed.
                     self.page.locator('input[type="file"]').set_input_files(activation_file_path)
                     print(f"Selected file: {activation_file_path}")
 
@@ -1274,11 +1509,6 @@ class PageObjectDataPlaneConfiguration(PageObjectDataPlane):
                         # the file is only readable while it is still mounted, and the shared
                         # tail below turns it into the warning message.
                         add_button_never_enabled = True
-                elif not skipped_reason:
-                    # Only when the 'Upload' option was there and clicked: its own absence is
-                    # already reported above, and naming both would blame two separate steps
-                    # for one missing dialog.
-                    skipped_reason = "The 'Add New License File' dialog never appeared, so the file was never attached."
 
             # A missed option or dialog still falls through to the shared check below: the
             # license may already be linked, and skipping the report write on that run would

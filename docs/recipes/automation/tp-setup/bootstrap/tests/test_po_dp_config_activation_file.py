@@ -65,6 +65,7 @@
 # Browser-free: the page is a MagicMock whose locator() is routed by selector string,
 # following the sibling page_object suites.
 
+import os
 from unittest.mock import MagicMock
 
 import pytest
@@ -73,6 +74,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from page_object.po_dp_config import (
     ACTIVATION_DIALOG_CLICK_TIMEOUT,
     ACTIVATION_DIALOG_SUBMIT_TIMEOUT,
+    LICENSE_DIALOG,
     PageObjectDataPlaneConfiguration,
 )
 from page_object.po_global import (
@@ -83,6 +85,8 @@ from page_object.po_global import (
 from utils.color_logger import ColorLogger
 from utils.env import ENV
 from utils.util import Util
+from utils.report import ReportYaml
+from utils.helper import Helper
 
 DP_NAME = "k8s-auto-dp1"
 GLOBAL_DP_NAME = "Global"
@@ -91,7 +95,8 @@ ACTIVATION_URL = "https://activation.example.com"
 
 LINKED_LABEL = "span"                                        # 'Currently linked to the ...' / 'View License'
 UPLOAD_OPTION = "#add-global-license-file"
-DROP_ZONE = ".license-file-drop-zone"
+# The one probe that waits for either license dialog; the legacy drop zone is its UXPL half.
+DROP_ZONE = LICENSE_DIALOG
 FILE_INPUT = 'input[type="file"]'
 ADD_BTN_ENABLED = "#add-activation-url-btn:not([disabled])"
 ADD_BTN = "#add-activation-url-btn"
@@ -144,6 +149,7 @@ def _child(selector, visible=False, count=0, text=""):
     """
     child = MagicMock()
     child.selector = selector
+    child.first.selector = selector
     child.count.return_value = count
     child.is_visible.return_value = visible
     child.first.is_visible.return_value = visible
@@ -657,6 +663,10 @@ class TestGreenRunStaysQuiet:
         leftover as this step's failure."""
         po = _new(PageObjectDataPlaneConfiguration)
         po.select_in_product_activation = MagicMock(return_value=False)
+        # The API fallback is stubbed OUT here on purpose: this test is about leaving a
+        # caller's modal alone, and letting the real uploader run would mix its own
+        # environment-dependent warnings into the assertion below.
+        po.upload_activation_via_api = MagicMock(return_value=False)
         registry = _wire_locators(po)
         modal = _wire_open_modal(registry)
         warnings = _wire_warnings(monkeypatch)
@@ -669,7 +679,138 @@ class TestGreenRunStaysQuiet:
         assert modal["closed_by"] == []
         assert modal["open"] is True
         assert written == []
-        assert warnings["log"] == ["In-Product Activation option is disabled, skip config Activation."]
+        # The radio being undrivable is no longer the end of the story: the API fallback is
+        # attempted, and only its failure makes this a dead end.
+        assert warnings["log"] == [
+            "In-Product Activation radio not found in the UI; falling back to the API.",
+            f"Activation could not be configured for Data Plane '{DP_NAME}' by UI or API.",
+        ]
+
+
+class TestTheApiFallbackWhenTheRadioCannotBeDriven:
+    """A licence must not depend on one UI control when a working uploader already exists.
+
+    This is the PCP root cause: the licence was uploaded ONLY by the CLI/API path
+    (page_cli.py Step 3), which runs only when TP_AUTO_USE_CLI=true. The recipe defaults
+    that flag to false, so ordinary builds took the UI path, the radio could not be driven,
+    and the box came up UNLICENSED - which surfaces much later as TAS-1001 at app START,
+    nowhere near the build step that actually skipped.
+    """
+
+    def test_the_radio_failing_triggers_the_api_upload(self, monkeypatch):
+        po = _new(PageObjectDataPlaneConfiguration)
+        po.select_in_product_activation = MagicMock(return_value=False)
+        po.upload_activation_via_api = MagicMock(return_value=True)
+        _wire_locators(po)
+        warnings = _wire_warnings(monkeypatch)
+        _wire_check_dom_visibility(monkeypatch, [False])
+
+        po.dp_config_activation_file(DP_NAME, True, "")
+
+        # use_global is passed through: it decides which value gets RECORDED, and the
+        # DP-level step can only read one of the two. See the CRITICAL test below.
+        po.upload_activation_via_api.assert_called_once_with(DP_NAME, True)
+        # A SUCCESSFUL fallback must not leave a failure warning behind: a licence that was
+        # applied and a licence that was skipped have to read differently in the log.
+        assert warnings["log"] == [
+            "In-Product Activation radio not found in the UI; falling back to the API.",
+        ]
+
+    def test_a_failed_api_upload_is_reported_not_swallowed(self, monkeypatch):
+        po = _new(PageObjectDataPlaneConfiguration)
+        po.select_in_product_activation = MagicMock(return_value=False)
+        po.upload_activation_via_api = MagicMock(return_value=False)
+        _wire_locators(po)
+        warnings = _wire_warnings(monkeypatch)
+        _wire_check_dom_visibility(monkeypatch, [False])
+
+        po.dp_config_activation_file(DP_NAME, True, "")
+
+        assert warnings["log"][-1] == (
+            f"Activation could not be configured for Data Plane '{DP_NAME}' by UI or API."
+        )
+
+    def test_the_global_fallback_records_what_the_DP_step_can_actually_READ(self, monkeypatch):
+        """CRITICAL (review finding on #473). The recorded value is a CONTRACT between the
+        Global-level step and the DP-level step, and the fallback was writing the wrong side
+        of it.
+
+        dp_config_activation() at DP level reads the GLOBAL DP's recorded activation and
+        accepts only "file" or "server"; anything else falls through to
+        "No Global activation configured, skipping DP activation link."
+
+        The existing UI path keys this on use_global, NOT on scope:
+            use_global=True  (DP linking to Global) -> "Global"
+            use_global=False (the Global file itself) -> "file"
+
+        The fallback recorded "Global" at Global level, so the subscription licence landed
+        and then NO DP WAS EVER LINKED - in exactly the scenario this PR exists to fix.
+        """
+        po = _new(PageObjectDataPlaneConfiguration)
+        written = _wire_report(monkeypatch)
+        # ENV is a FROZEN dataclass - monkeypatching a field on it raises
+        # FrozenInstanceError. Point the path helper at a file that really exists instead;
+        # that is the only thing this code path reads ENV for.
+        monkeypatch.setattr(Helper, "get_file_fullpath_in_upload_folder",
+                            staticmethod(lambda _n: __file__), raising=False)
+        monkeypatch.setenv("TIBCOP_CLI_OAUTH_TOKEN", "t")
+        monkeypatch.setenv("TIBCOP_CLI_CPURL", "https://cp.example")
+        import api_object.resources as _res
+        monkeypatch.setattr(_res.LicenseApi, "upload_license_file",
+                            lambda self, path, dp_id=None: {"ok": True}, raising=False)
+
+        po.upload_activation_via_api(GLOBAL_DP_NAME, use_global=False)
+
+        # "file" is what dp_config_activation() will accept. "Global" is not.
+        assert written == [(GLOBAL_DP_NAME, "activation", "file")]
+
+    def test_a_DP_link_happens_for_file_but_NOT_for_the_value_the_bug_wrote(self, monkeypatch):
+        """The other half of the contract, pinned from the READER's side.
+
+        Stated honestly: the "file" case already passed before the fix - the reader was never
+        broken. What makes this test earn its place is the SECOND half: it pins that "Global",
+        the value the bug wrote at Global level, does NOT link and DOES warn. Without that,
+        the test would pass just as happily against the broken code.
+        """
+        po = _new(PageObjectDataPlaneConfiguration)
+        monkeypatch.setattr(ReportYaml, "get_dataplane_info",
+                            staticmethod(lambda dp, key: "file"), raising=False)
+        warnings = _wire_warnings(monkeypatch)
+        linked = []
+        po.dp_config_activation_file = lambda dp, ug, path: linked.append((dp, ug))
+
+        po.dp_config_activation(DP_NAME, True)
+        assert linked == [(DP_NAME, True)], "the DP was never linked to the Global licence"
+        assert not any("No Global activation configured" in m for m in warnings["log"])
+
+        # And the value the bug wrote must NOT satisfy the reader.
+        linked.clear()
+        warnings["log"].clear()
+        monkeypatch.setattr(ReportYaml, "get_dataplane_info",
+                            staticmethod(lambda dp, key: "Global"), raising=False)
+        po.dp_config_activation(DP_NAME, True)
+        assert linked == [], "'Global' must not be accepted as a Global activation record"
+        assert any("No Global activation configured" in m for m in warnings["log"])
+
+    def test_the_old_message_claimed_something_it_never_tested(self, monkeypatch):
+        """Regression guard on the WORDING, not just the behaviour.
+
+        The old text asserted the radio "is disabled". select_in_product_activation() only
+        ever asked whether a visible <label> with that text existed inside an enabled-input
+        UXPL wrapper - it cannot tell `disabled` from `markup changed` from `not found`.
+        That wrong assertion is what sent the original investigation toward entitlements
+        instead of the build path, so it must not come back.
+        """
+        po = _new(PageObjectDataPlaneConfiguration)
+        po.select_in_product_activation = MagicMock(return_value=False)
+        po.upload_activation_via_api = MagicMock(return_value=True)
+        _wire_locators(po)
+        warnings = _wire_warnings(monkeypatch)
+        _wire_check_dom_visibility(monkeypatch, [False])
+
+        po.dp_config_activation_file(DP_NAME, True, "")
+
+        assert not any("is disabled" in m for m in warnings["log"])
 
 
 class TestCleanupNeverMasksTheRealFailure:
@@ -1233,3 +1374,98 @@ class TestFailureNamesTheSubCause:
         assert "expired" not in message
         assert "The dialog reported no error message" not in message
         assert registry[MODAL].last.inner_text.call_count == 0
+
+
+class TestTheFallbackUploadsAtTheRIGHTScope:
+    """The live proof on ins-syan-a75-lic (2026-10-06) showed the fallback FIRING and the box
+    still coming up unlicensed. Both uploads went to SUBSCRIPTION, including the one for the
+    data plane:
+
+        [SUCCESS] Uploaded activation file via API (SUBSCRIPTION) for Data Plane 'Global'.
+        [SUCCESS] Uploaded activation file via API (SUBSCRIPTION) for Data Plane 'k8s-auto-dp1'.
+
+    `upload_activation_via_api` builds `scope = f"DataPlane {dp_id}" if dp_id else "SUBSCRIPTION"`
+    and BOTH call sites omitted `dp_id`, so it was always None and the parameter was dead code.
+
+    Why that is fatal is already recorded in this repo from the alpha68 incident: a
+    SUBSCRIPTION-scope licence is NOT pushed to a data plane that registered BEFORE it existed.
+    The DATAPLANE-scope upload is the one that creates `cp-license-file-secret` and so the one
+    that lets BW/Flogo actually start. Without it the engine fails its entitlement check
+    (`TIBCO_FLOGO_CCS` / `TalkToServer failed`) and the app crash-loops.
+
+    NOTE on the naming, which reads backwards: `use_global=True` is the DP-LEVEL case (a DP
+    linking to the Global licence); `use_global=False` is the Global level itself.
+    """
+
+    @staticmethod
+    def _wire_upload(monkeypatch, calls, dataplanes=((("k8s-auto-dp1"), "dp-id-123"),)):
+        """Capture the dp_id every upload is made with, and stub the DP-id lookup."""
+        monkeypatch.setattr(Helper, "get_file_fullpath_in_upload_folder",
+                            staticmethod(lambda _n: __file__), raising=False)
+        monkeypatch.setenv("TIBCOP_CLI_OAUTH_TOKEN", "t")
+        monkeypatch.setenv("TIBCOP_CLI_CPURL", "https://cp.example")
+        import api_object.resources as _res
+        monkeypatch.setattr(_res.LicenseApi, "upload_license_file",
+                            lambda self, path, dp_id=None: calls.append(dp_id) or {"ok": True},
+                            raising=False)
+        import api_object.client as _client
+        mapping = dict(dataplanes)
+
+        def _resolve(self, name):
+            if name not in mapping:
+                raise RuntimeError(f"DataPlane '{name}' not found")
+            return mapping[name]
+
+        monkeypatch.setattr(_client.ConsoleApiClient, "resolve_dataplane_id", _resolve, raising=False)
+        monkeypatch.setattr(_client.ConsoleApiClient, "from_auto_token",
+                            classmethod(lambda cls, base_url=None, **kw: cls.__new__(cls)),
+                            raising=False)
+
+    def test_a_DP_level_fallback_uploads_at_DATAPLANE_scope_NOT_subscription(self, monkeypatch):
+        """THE regression. This is what shipped broken and what the live box proved.
+
+        A SUBSCRIPTION-scope upload for a NAMED data plane is the bug: it reads back fine,
+        reports SUCCESS, and leaves the data plane with no licence.
+        """
+        po = _new(PageObjectDataPlaneConfiguration)
+        _wire_report(monkeypatch)
+        calls = []
+        self._wire_upload(monkeypatch, calls)
+
+        assert po.upload_activation_via_api(DP_NAME, use_global=True) is True
+
+        assert calls == ["dp-id-123"], (
+            "the DP-level fallback must upload at DATAPLANE scope; "
+            f"dp_id={calls!r} (None means it went to SUBSCRIPTION, which does NOT licence a DP)"
+        )
+
+    def test_the_Global_call_still_goes_to_SUBSCRIPTION(self, monkeypatch):
+        """The other side of the contract. Fixing the DP case must not drag the Global case
+        onto a DP scope - the Global licence genuinely belongs at subscription level, and the
+        DP-level step later links to it."""
+        po = _new(PageObjectDataPlaneConfiguration)
+        _wire_report(monkeypatch)
+        calls = []
+        self._wire_upload(monkeypatch, calls)
+
+        assert po.upload_activation_via_api(GLOBAL_DP_NAME, use_global=False) is True
+
+        assert calls == [None], f"the Global upload must stay SUBSCRIPTION-scoped; got dp_id={calls!r}"
+
+    def test_an_unresolvable_DP_id_FAILS_rather_than_uploading_to_the_wrong_scope(self, monkeypatch):
+        """Reported, not silently downgraded.
+
+        If the id cannot be resolved, falling back to a SUBSCRIPTION upload would reproduce the
+        exact bug while logging SUCCESS. A useless upload that reports success is worse than a
+        failure: it sends the next reader to the CP instead of to this function.
+        """
+        po = _new(PageObjectDataPlaneConfiguration)
+        _wire_report(monkeypatch)
+        calls = []
+        self._wire_upload(monkeypatch, calls, dataplanes=(("some-other-dp", "x"),))
+        warnings = _wire_warnings(monkeypatch)
+
+        assert po.upload_activation_via_api(DP_NAME, use_global=True) is False
+        assert calls == [], "nothing must be uploaded when the scope cannot be determined"
+        assert any("DataPlane id" in m or "data plane id" in m.lower() for m in warnings["log"]), \
+            f"the failure must say WHICH prerequisite is missing; got {warnings['log']!r}"

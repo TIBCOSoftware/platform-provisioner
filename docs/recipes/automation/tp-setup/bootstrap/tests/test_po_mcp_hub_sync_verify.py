@@ -182,6 +182,8 @@ def _patch_push_ui():
         patch.object(PageObjectMcpHub, "_detail_push_button", return_value=MagicMock()),
         patch.object(PageObjectMcpHub, "_diff_confirm_push", return_value=MagicMock()),
         patch("page_object.po_mcp_hub.Util.check_dom_visibility", return_value=True),
+        # the preview diff loaded (no dp-action-diff-error; PCP-25522 branch not taken)
+        patch.object(PageObjectMcpHub, "_is_visible_now", return_value=False),
     ]
 
 
@@ -372,3 +374,117 @@ def test_refresh_mixed_null_then_zero_reports_zero_not_readfail():
     msg = exit_error.call_args[0][0]
     assert "did not register" in msg or "0 tools" in msg
     assert "kept failing" not in msg
+
+
+# === PCP-25522: Preview diff cannot load while the gateway is unreachable ================
+#
+# tp-mcp-hub PCP-25205 (2026-10-05) changed PushFlowDialog to `disabled={diffLoading ||
+# diffError}`. The diff is read from the gateway, so on ins-owen-mcp-79 (mcp-hub
+# 1.22.0-alpha.79) a gateway pod still pulling its image showed dp-action-diff-error
+# ("Couldn't load the pending changes") and a disabled Push; the automation clicked it until
+# a 30s Locator.click timeout. dp-action-diff-error arrived in that same Hub commit
+# (88c90532), but the recovery keys on the actual state — error shown AND Push disabled —
+# so a build that shows the error with Push still enabled keeps the push-first ordering.
+
+
+def _diff_po(error_visible, push_enabled_now):
+    """po whose diff-error probe reads ``error_visible``, whose Push reports
+    ``push_enabled_now`` on the instantaneous probe, with the online wait and the Retry click
+    observable in call order."""
+    po = _make_po()
+    po._is_visible_now = MagicMock(return_value=error_visible)
+    push = MagicMock()
+    push.is_enabled.return_value = push_enabled_now
+    po._diff_confirm_push = MagicMock(return_value=push)
+    calls = MagicMock()
+    po._wait_for_gateway_online = calls.wait_online
+    calls.wait_online.return_value = GW_ID
+    retry = calls.retry
+    po.page.get_by_test_id.side_effect = (
+        lambda tid: MagicMock(first=MagicMock(click=retry)) if tid == "dp-action-diff-error-retry"
+        else MagicMock())
+    return po, calls, push
+
+
+def test_diff_error_with_push_disabled_waits_for_online_then_retries():
+    po, calls, push = _diff_po(error_visible=True, push_enabled_now=False)
+    with patch("page_object.po_mcp_hub.Util.check_dom_enabled", return_value=True) as enabled_wait, \
+         patch("page_object.po_mcp_hub.Util.exit_error",
+               side_effect=AssertionError("must not abort once Push enables")):
+        gid = po._retry_diff_when_gateway_unreachable(GW_ID, dp_name=DP_NAME)
+    assert gid == GW_ID
+    # wait for online FIRST, then press the dialog's own Retry — never the other way round
+    assert [c[0] for c in calls.mock_calls] == ["wait_online", "retry"]
+    assert calls.wait_online.call_args.kwargs.get("dp_name") == DP_NAME
+    # positive readiness after Retry: Push itself must enable
+    assert enabled_wait.call_args[0][1] is push
+
+
+def test_diff_error_with_push_enabled_keeps_push_first():
+    """A build that shows the error but still allows Push: no online wait, no Retry — the
+    documented push-first ordering (push is what brings an older gateway online) stays."""
+    po, calls, _ = _diff_po(error_visible=True, push_enabled_now=True)
+    assert po._retry_diff_when_gateway_unreachable(GW_ID, dp_name=DP_NAME) == GW_ID
+    assert calls.mock_calls == []
+
+
+def test_no_diff_error_takes_no_detour():
+    """Older Hub / gateway already online: the diff loaded, so no online wait and no Retry."""
+    po, calls, _ = _diff_po(error_visible=False, push_enabled_now=False)
+    assert po._retry_diff_when_gateway_unreachable(GW_ID, dp_name=DP_NAME) == GW_ID
+    assert calls.mock_calls == []
+
+
+def test_slow_diff_error_is_waited_for_before_deciding():
+    """Review (fcastill / Opus): the diff to an unreachable gateway can take longer to fail
+    than the caller's 10s diff-total wait. While it is still loading (no error yet, Push
+    disabled) the decision must keep waiting, then take the detour once the error shows —
+    not fall through to clicking a disabled Push."""
+    po, calls, _ = _diff_po(error_visible=False, push_enabled_now=False)
+    probes = iter([False, False, False, True])  # error renders on the 4th probe
+    po._is_visible_now = MagicMock(side_effect=lambda _loc: next(probes, True))
+    with patch("page_object.po_mcp_hub.Util.check_dom_enabled", return_value=True), \
+         patch("page_object.po_mcp_hub.Util.exit_error",
+               side_effect=AssertionError("must not abort once Push enables")):
+        po._retry_diff_when_gateway_unreachable(GW_ID, dp_name=DP_NAME)
+    assert [c[0] for c in calls.mock_calls] == ["wait_online", "retry"]
+    assert po.page.wait_for_timeout.call_count >= 2  # it waited for the error to settle
+
+
+def test_in_sync_diff_with_push_enabled_does_not_wait():
+    """No changes / diff loaded: Push is enabled at once, so the settle wait returns
+    immediately — no added latency on the common path."""
+    po, calls, _ = _diff_po(error_visible=False, push_enabled_now=True)
+    assert po._retry_diff_when_gateway_unreachable(GW_ID, dp_name=DP_NAME) == GW_ID
+    assert calls.mock_calls == []
+    po.page.wait_for_timeout.assert_not_called()
+
+
+def test_push_still_disabled_after_online_and_retry_fails_loud():
+    po, calls, _ = _diff_po(error_visible=True, push_enabled_now=False)
+    with patch("page_object.po_mcp_hub.Util.check_dom_enabled", return_value=False), \
+         patch("page_object.po_mcp_hub.Util.exit_error", side_effect=SystemExit(1)) as exit_error:
+        with pytest.raises(SystemExit):
+            po._retry_diff_when_gateway_unreachable(GW_ID, dp_name=DP_NAME)
+    assert "stays disabled" in exit_error.call_args[0][0]
+
+
+def test_push_to_gateway_recovers_diff_error_before_clicking_push():
+    """End to end through push_to_gateway: the recovery runs BEFORE the diff Push click."""
+    po = _make_po()
+    order = MagicMock()
+    po._retry_diff_when_gateway_unreachable = MagicMock(
+        side_effect=lambda gid, dp_name=None: (order.recover(), gid)[1])
+    diff_push = MagicMock(click=order.push_click)
+    po._refresh_and_count_tools = MagicMock(return_value=3)
+    po._wait_for_gateway_online = MagicMock(return_value=GW_ID)
+    po._api_gateway_sync_status_soft = MagicMock(return_value="synced")
+    with patch.object(PageObjectMcpHub, "goto_gateway"), \
+         patch.object(PageObjectMcpHub, "wait_for_gateway_deployed"), \
+         patch.object(PageObjectMcpHub, "_detail_push_button", return_value=MagicMock()), \
+         patch.object(PageObjectMcpHub, "_diff_confirm_push", return_value=diff_push), \
+         patch("page_object.po_mcp_hub.Util.check_dom_visibility", return_value=True), \
+         patch("page_object.po_mcp_hub.Util.exit_error",
+               side_effect=AssertionError("must not abort on a recovered push")):
+        assert po.push_to_gateway(gateway_id=GW_ID, min_tools=1, dp_name=DP_NAME) == 3
+    assert [c[0] for c in order.mock_calls] == ["recover", "push_click"]

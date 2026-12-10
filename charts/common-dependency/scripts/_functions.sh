@@ -847,7 +847,11 @@ function common::export_variables() {
     local _value=""
     _value=$(echo "$_env" | yq4 '.value')
     common::debug "$_key=$_value"
-    eval export "${_key}"="${_value}"
+    # Quote the RHS inside eval so a value containing spaces (e.g. a flag list
+    # like "DRY=0 DG_MODE=lite DG_GW_NAME=...") is assigned whole instead of being
+    # word-split into separate assignments. eval is kept so globalEnvVariable values
+    # that reference other vars (e.g. ${GUI_SCRIPT_ENV:-""}) still expand.
+    eval export "${_key}=\"${_value}\""
   done
 }
 

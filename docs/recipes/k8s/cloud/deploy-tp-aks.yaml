@@ -44,7 +44,7 @@ meta:
 
     # cluster
     TP_CLUSTER_NAME: ${GUI_TP_CLUSTER_NAME}
-    TP_CLUSTER_VERSION: ${GUI_TP_CLUSTER_VERSION:-1.33}
+    TP_CLUSTER_VERSION: ${GUI_TP_CLUSTER_VERSION:-1.37}
     TP_AUTHORIZED_IP: ${GUI_TP_AUTHORIZED_IP} # your ip x.x.x.x/32
     TP_VNET_CIDR: ${GUI_TP_VNET_CIDR:-"10.4.0.0/16"}
     TP_AKS_SUBNET_CIDR: ${GUI_TP_AKS_SUBNET_CIDR:-"10.4.0.0/20"}
@@ -93,7 +93,7 @@ meta:
 
     # elasticsearch
     TP_DEPLOY_ES: "true" # set to true to deploy elasticsearch
-    TP_CONFIG_ES_VERSION: "8.17.3" # version of elasticsearch
+    TP_CONFIG_ES_VERSION: "9.5.3" # version of elasticsearch
     TP_CONFIG_ES_KIBANA_COUNT: "0" # number of kibana instances
     TP_DEPLOY_ES_INGRESS: "true" # set to true to deploy elasticsearch ingress
     TP_DEPLOY_KIBANA: "true" # set to true to deploy kibana
@@ -124,6 +124,7 @@ meta:
     TP_ENABLE_INGRESS_CONTROLLER: $([[ "$TP_INGRESS_CLASS" == "nginx" || "$TP_INGRESS_CLASS" == "traefik" || "$TP_INGRESS_CLASS" == "haproxy" || "$TP_INGRESS_CLASS" == "nginx-gateway-fabric" ]] && echo "true" || echo "false")
     TP_ENABLE_HAPROXY: $([[ "$TP_INGRESS_CLASS" == "haproxy" ]] && echo "true" || echo "false")
     TP_ENABLE_ISTIO_GATEWAY: $([[ "$TP_INGRESS_CLASS" == "istio-gateway" ]] && echo "true" || echo "false")
+    TP_EXTERNAL_DNS_SOURCES: $([[ "$TP_INGRESS_CLASS" == "nginx-gateway-fabric" || "$TP_INGRESS_CLASS" == "istio-gateway" ]] && echo "[ingress,service,gateway-httproute]" || echo "[ingress,service]")
     TP_ENABLE_SECONDARY_KONG: $([[ "$TP_SECONDARY_INGRESS_CLASS" == "kong" ]] && echo "true" || echo "false")
     TP_DEPLOY_SECONDARY_INGRESS: $([[ "$TP_ENABLE_SECONDARY_KONG" == "true" ]] && echo "true" || echo "false")
     TP_SKIP_GENERATE_MAIN_INGRESS_CERTIFICATE: false
@@ -228,12 +229,8 @@ helmCharts:
         # only register DNS for these ingress classes
         - --ingress-class=${TP_INGRESS_CLASS}
         - --txt-wildcard-replacement=wildcard    # issue for Azure dns zone: https://github.com/kubernetes-sigs/external-dns/issues/2922
-        - --gateway-namespace=${TP_INGRESS_NAMESPACE}
       gatewayNamespace: ${TP_INGRESS_NAMESPACE}
-      sources:
-      - ingress
-      - service
-      - gateway-httproute
+      sources: ${TP_EXTERNAL_DNS_SOURCES}
   cluster:
     names:
       - ${TP_CLUSTER_NAME}
@@ -323,7 +320,8 @@ helmCharts:
       traefik:
         enabled: ${TP_ENABLE_TRAEFIK}
         service:
-          type: LoadBalancer # use NLB for Traefik, set to ClusterIP when using ALB
+          spec:
+            type: LoadBalancer # use NLB for Traefik, set to ClusterIP when using ALB
           annotations:
             external-dns.kubernetes.io/hostname: "*.${TP_DOMAIN}"
             service.beta.kubernetes.io/azure-load-balancer-health-probe-request-path: /healthz
@@ -848,7 +846,7 @@ helmCharts:
     timeout: 1h
     labels: "layer=2"
 - name: eck-operator
-  version: 2.16.1 # release: https://artifacthub.io/packages/helm/elastic/eck-operator
+  version: 3.5.0 # release: https://artifacthub.io/packages/helm/elastic/eck-operator
   condition: ${TP_INSTALL_O11Y}
   repo:
     helm:
@@ -910,7 +908,7 @@ helmCharts:
     createNamespace: true
     labels: "layer=2"
 - name: kube-prometheus-stack
-  version: "69.3.3" # release: https://artifacthub.io/packages/helm/prometheus-community/kube-prometheus-stack
+  version: "91.8.2" # release: https://artifacthub.io/packages/helm/prometheus-community/kube-prometheus-stack
   condition: ${TP_INSTALL_O11Y}
   repo:
     helm:
@@ -918,9 +916,13 @@ helmCharts:
   values:
     keepPrevious: true
     content: |
+      crds:
+        upgradeJob:
+          enabled: true
       grafana:
-        plugins:
-          - grafana-piechart-panel
+        # grafana-piechart-panel is an Angular plugin and does not load on
+        # Grafana 13 (bundled from chart 84+).
+        plugins: []
         ingress:
           enabled: true
           ingressClassName: ${TP_INGRESS_CLASS}
@@ -929,6 +931,10 @@ helmCharts:
         adminPassword: ${TP_GRAFANA_ADMIN_PASSWORD}
       prometheus:
         prometheusSpec:
+          # pin the Prometheus server to the 3.13 LTS line; chart 91.8.2 defaults
+          # to the non-LTS v3.14.0. Operator v0.94.1 supports 3.13.x.
+          image:
+            tag: v3.13.4-distroless
           enableRemoteWriteReceiver: true
           remoteWriteDashboards: true
           additionalScrapeConfigs:

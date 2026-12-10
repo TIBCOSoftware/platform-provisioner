@@ -52,6 +52,7 @@ import yaml as yaml_lib
 
 from page_object import po_bmdp_config
 from page_object.po_bmdp_config import (
+    EMS_DIALOG,
     EMS_DONE,
     EMS_HEALTH_ICON,
     EMS_REGISTER_BUTTON_LEGACY,
@@ -419,9 +420,9 @@ class FakePage:
         pass
 
 
-DIALOG_ROW = f"section.gemsModalDialog role=row FILTER[text={GROUP}!]"
+DIALOG_ROW = f"{EMS_DIALOG} role=row FILTER[text={GROUP}!]"
 BY_NAME = f"role=button[{EMS_REGISTER_BUTTON_NAME}]"
-ROW_REGISTER_BUTTON = "section.gemsModalDialog button[aria-label='Register']"
+ROW_REGISTER_BUTTON = f"{EMS_DIALOG} button[aria-label='Register']"
 
 CP121_DOM = {
     EMS_YAML_EDITOR: 1,
@@ -429,7 +430,7 @@ CP121_DOM = {
     EMS_VALIDATE_ALL: 1,
     EMS_REGISTER_GROUPS: 1,
     EMS_DONE: 1,
-    "section.gemsModalDialog": 1,
+    EMS_DIALOG: 1,
     DIALOG_ROW: 1,
     # Break 1, modelled exactly: the class the old code clicked matches NOTHING on 1.21.
     EMS_REGISTER_BUTTON_LEGACY: 0,
@@ -631,14 +632,14 @@ def test_done_waits_for_the_modal_to_close_before_the_list_is_read(no_side_effec
 
     drive_registration(page, monkeypatch, [EMS_STATUS_VALIDATED, EMS_STATUS_REGISTERED])
 
-    assert ("section.gemsModalDialog", "hidden") in page.waits, \
+    assert (EMS_DIALOG, "hidden") in page.waits, \
         "the list must not be read until the modal is gone"
 
 
 def test_a_modal_that_never_closes_fails_loudly(no_side_effects, monkeypatch):
     """Better than letting the caller hit an unexplained strict-mode violation."""
     page = register_page()
-    page.wait_for_raises.add(("section.gemsModalDialog", "hidden"))
+    page.wait_for_raises.add((EMS_DIALOG, "hidden"))
 
     with pytest.raises(SystemExit):
         drive_registration(page, monkeypatch, [EMS_STATUS_VALIDATED, EMS_STATUS_REGISTERED])

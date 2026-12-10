@@ -37,12 +37,24 @@ MODAL_CLOSE_CALLER_CLICK_TIMEOUT = 30000
 MODAL_CLOSE_RESOLVE_TIMEOUT = 1000
 # How long a modal is given to unmount after a close control fired.
 MODAL_CLOSE_SETTLE_MS = 500
+# The refreshed data plane pages render inside data-plane-shell, whose rail replaces both the
+# "Data Plane configuration" header button and the left-submenu menu. The inner div is probed
+# because the custom element host is inline and has no box of its own.
+DP_SHELL = "data-plane-shell > div.data-plane-shell"
+DP_RAIL = "nav.cp-sidebar#left-sub-menu"
+DP_SHELL_LOADED = f"{DP_SHELL} > ct-dp-header"
+# One of these renders on every page the shell detection runs on, in every supported build: the
+# shell, the data plane header of the DP page and CT landing (tibco-header from CP 1.15, the
+# pre-Fresco div.domain-data-title before it) or the master configuration menu.
+DP_PAGE_RENDERED = (f"{DP_SHELL}, ct-dp-header tibco-header, ct-dp-header .domain-data-title, "
+                    "left-submenu ul.menu-items")
 
 class PageObjectGlobal:
     def __init__(self, page):
         self.page = page
         self.env = ENV
         self.is_fresco = False
+        self.is_dp_shell = False
 
     def goto_left_navbar(self, item_name):
         ColorLogger.info(f"Going to left side menu ...")
@@ -234,6 +246,76 @@ class PageObjectGlobal:
         else:
             ColorLogger.info("Fresco header UI not detected.")
 
+    def detect_dp_shell_ui(self):
+        """Whether the current data plane page renders inside data-plane-shell.
+
+        It waits for the page to render first: read too early, an absent shell would be
+        indistinguishable from a page that has not drawn yet.
+        """
+        if (not self.page.locator(DP_PAGE_RENDERED).first.is_visible()
+                and not Util.check_dom_visibility(self.page, self.page.locator(DP_PAGE_RENDERED).first, 2, 30)):
+            Util.exit_error("The data plane page did not render.", self.page, "detect_dp_shell_ui.png")
+        self.is_dp_shell = bool(self.page.locator(DP_SHELL).first.is_visible())
+        ColorLogger.info(f"Data plane shell UI {'detected' if self.is_dp_shell else 'not detected'}.")
+        return self.is_dp_shell
+
+    def goto_dp_rail_item(self, *item_ids, required=True):
+        """Open each group in item_ids, then click the last id, which must be a page.
+
+        Groups are opened through the caret, which reports aria-expanded on every group. A
+        group in the active trail is already open, and a second click would close it.
+
+        An item missing from the menu or blocked for the user ends the run, unless required
+        is False: then it is reported as a warning and the result is False.
+        """
+        # The shell greys out a permission-gated item until the data plane has loaded, and the
+        # header mounts on that same load, so only after it is a blocked item really blocked.
+        if (not self.page.locator(DP_SHELL_LOADED).is_visible()
+                and not Util.check_dom_visibility(self.page, self.page.locator(DP_SHELL_LOADED), 2, 30)):
+            Util.exit_error("The data plane header never loaded in the data plane shell.", self.page,
+                            "goto_dp_rail_item.png")
+        *groups, leaf = item_ids
+        for group in groups:
+            if not self._dp_rail_item_label(group, required):
+                return False
+            caret = f"{DP_RAIL} li#{group} > div.menu-item-row > button.menu-item-caret"
+            self.page.locator(caret).wait_for(state="visible")
+            if self.page.locator(caret).get_attribute("aria-expanded") != "true":
+                self.page.locator(caret).click()
+                print(f"Expanded '{group}' rail group")
+            self.page.locator(f"{DP_RAIL} ul#{group}-children").wait_for(state="visible")
+        label = self._dp_rail_item_label(leaf, required)
+        if not label:
+            return False
+        self.page.locator(label).click()
+        print(f"Clicked '{leaf}' rail item")
+        self.page.locator(f'{label}[aria-current="page"]').wait_for(state="visible")
+        return True
+
+    def _dp_rail_item_label(self, item_id, required):
+        """Return the label selector of a rail item the user can open, else name why not.
+
+        The menu model leaves some items out for a data plane (a product it does not run) and
+        blocks others for a user (a missing observability role): the label is aria-disabled, the
+        row has no caret, and the reason sits in span.permission-reason#<id>-tooltip.
+        """
+        row = f"{DP_RAIL} li#{item_id}"
+        label = f"{row} > div.menu-item-row > button.menu-item-label"
+        if (not self.page.locator(label).is_visible()
+                and not Util.check_dom_visibility(self.page, self.page.locator(label), 2, 30)):
+            problem = f"Data plane menu item '{item_id}' is not in the menu of this data plane."
+            screenshot = f"dp_rail_{item_id}_missing.png"
+        elif self.page.locator(label).get_attribute("aria-disabled") == "true":
+            reason = self.page.locator(f"{row} > span.permission-reason#{item_id}-tooltip").inner_text().strip()
+            problem = f"Data plane menu item '{item_id}' is blocked for this user: {reason or 'no reason shown'}"
+            screenshot = f"dp_rail_{item_id}_blocked.png"
+        else:
+            return label
+        if required:
+            Util.exit_error(problem, self.page, screenshot)
+        Util.warning_screenshot(problem, self.page, screenshot)
+        return None
+
     def selector_header_dp_name(self):
         return "tibco-header tibco-breadcrumbs .p-breadcrumb-item"
 
@@ -291,4 +373,61 @@ class PageObjectGlobal:
                 print(f"Get app status: {app_status}")
         except Exception as e:
             Util.warning_screenshot(f"Failed to get app status: {str(e)}", self.page, "get_app_status.png")
+        return app_status
+
+    @staticmethod
+    def app_status_is_running(app_status):
+        """True when the UI's app status means Running, compared forgivingly.
+
+        PCP-25468. `get_app_status()` already removes a `Status:` prefix and strips surrounding
+        whitespace, but it does NOT normalise case. A build must not fail because the UI one day
+        renders `running` instead of `Running`, so this casefolds as well — the comparison is
+        guarding against "the app did not start", not against a styling change.
+        """
+        return (app_status or "").strip().casefold() == "running"
+
+    def wait_for_app_status_running(self, app_name, max_attempts=36, interval_ms=5000):
+        """Poll `get_app_status()` until it reads Running; return the LAST status observed.
+
+        ⚠️ WHY THIS POLLS INSTEAD OF READING ONCE — PCP-25468, and this is the whole point.
+        The caller gets here by waiting for the **Stop button** to appear. That button is an
+        IMMEDIATE UI reaction to clicking Start; it is not evidence that the app started.
+
+        Measured on ins-syan-a76-lic, on a box where the app genuinely came up (pod 2/2
+        Running, `Runtime started in 5.01316ms` in the app's own log):
+
+            Clicked 'Start' app button
+            Dom is now visible          <- the Stop button, instantly
+            Get app status: Stopped     <- read right then
+
+        So a single read at that moment is simply TOO EARLY, and `Stopped` there is correct
+        rather than wrong. Comparing it strictly would fail healthy builds instead of catching
+        broken ones — a false green traded for a false red. Only a status that never becomes
+        Running within the wait is evidence the app did not start.
+
+        ⛔ DO NOT ADD AN EARLY BAIL-OUT ON "Failure". It is the obvious optimisation — why wait
+        three minutes when the UI already said Failure? — and it is WRONG. Measured on
+        ins-syan-a76-lic, a HEALTHY start (pod 2/2 Running, zero restarts, its own
+        "Runtime started in 4.30005ms"):
+
+            Stopped -> Failure -> Failure -> Scaling -> Scaling -> Running
+
+        `Failure` from this UI is a TRANSIENT, not a verdict. Bailing out on it would fail
+        healthy starts at the second poll. This waits for `Running` specifically and treats
+        EVERYTHING else — Stopped, Failure, Scaling, and whatever a future CP adds — as
+        "not there yet", which is the only shape that survives that sequence.
+        """
+        app_status = ""
+        for attempt in range(1, max_attempts + 1):
+            app_status = self.get_app_status()
+            if self.app_status_is_running(app_status):
+                return app_status
+            if attempt < max_attempts:
+                print(f"App '{app_name}' status is '{app_status}'; waiting for 'Running' "
+                      f"(attempt {attempt}/{max_attempts})...")
+                self.page.wait_for_timeout(interval_ms)
+        # The bound is LOGGED, not silent: "it never reached Running" is only meaningful next
+        # to how long we actually waited for it.
+        print(f"App '{app_name}' never reached 'Running' within "
+              f"{max_attempts * interval_ms // 1000}s; last status seen: '{app_status}'")
         return app_status

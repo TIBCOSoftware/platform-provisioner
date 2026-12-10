@@ -75,6 +75,7 @@ recipe: |
           httpIngress:
             annotations:
               alb.ingress.kubernetes.io/group.name: "${DP_PUBLIC_DOMAIN}"
+              alb.ingress.kubernetes.io/ssl-policy: "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"
               external-dns.kubernetes.io/hostname: "*.${DP_PUBLIC_DOMAIN}"
               # this will be used for external-dns annotation filter
               kubernetes.io/ingress.class: alb

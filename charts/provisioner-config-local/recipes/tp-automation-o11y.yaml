@@ -56,6 +56,9 @@ meta:
     GUI_TP_AUTO_ENABLE_O11Y_WIDGET: false
     GUI_TP_AUTO_ENABLE_K8S_MCP_SERVER: false
     GUI_TP_AUTO_ENABLE_INFRA_MCP_SERVER: ""
+    # "Deploy MCP Gateway" (gateway + MCP servers + push) on the Data Plane. Needs tibco-cp-mcp-hub on the CP.
+    # The on-prem install pipelines (cicinfra-cic2-provisioner-webui) set it from "Install tibco-cp-mcp-hub"
+    # when they also create the Data Plane (PCP-27451), so an installed MCP Hub always gets its gateway.
     GUI_TP_AI_ENABLE_MCP_HUB: false
     GUI_TP_AUTO_ENABLE_E2E_TEST: false
     GUI_TP_AUTO_USE_CLI: false
@@ -101,6 +104,21 @@ meta:
     GUI_TP_AUTO_GATEWAY_NAMESPACE: "ingress-system"
     GUI_TP_AUTO_GATEWAY_SECTION_NAME: ""
     GUI_TP_AUTO_STORAGE_CLASS: "hostpath"
+
+    # DP route resources (CLI mode only, GUI_TP_AUTO_USE_CLI). Empty = the DP is registered with tibcop (built-in routing).
+    # Set = the DP is registered through the CP API with route-resources, which the CP stores as the DP's system INGRESS
+    # resource instance; capabilities provisioned afterwards take their private route from it.
+    # OpenShift: CONTROLLER=openshiftRouter, SERVICE_DNS=router-internal-default.openshift-ingress.svc.cluster.local
+    # (NO port: the chart appends :80 and the CP API rejects one); FQDN empty = the CP sets dp-<dataPlaneId>.platform.local.
+    GUI_TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER: ""
+    GUI_TP_AUTO_DP_ROUTE_CONTROLLER_SERVICE_DNS: ""
+    GUI_TP_AUTO_DP_ROUTE_INGRESS_FQDN: ""
+    # MCP Hub gateway ingress (the INGRESS resource the Hub's Register-Gateway wizard creates). Empty = the global
+    # GUI_TP_AUTO_INGRESS_CONTROLLER / _CLASS_NAME and mcp-hub-<dp>.<CP domain>, as before. OpenShift: openshiftRouter,
+    # openshift-default and the router's apps domain (for example apps-crc.testing).
+    GUI_TP_AUTO_MCP_HUB_INGRESS_CONTROLLER: ""
+    GUI_TP_AUTO_MCP_HUB_INGRESS_CLASS_NAME: ""
+    GUI_TP_AUTO_MCP_HUB_FQDN_DOMAIN: ""
 
     # hybrid connectivity
     GUI_TP_AUTO_ENABLE_HYBRID_CONNECTIVITY: true
@@ -245,6 +263,12 @@ meta:
     TP_AUTO_GATEWAY_NAMESPACE: ${GUI_TP_AUTO_GATEWAY_NAMESPACE:-"ingress-system"}
     TP_AUTO_GATEWAY_SECTION_NAME: ${GUI_TP_AUTO_GATEWAY_SECTION_NAME:-""}
     TP_AUTO_STORAGE_CLASS: ${GUI_TP_AUTO_STORAGE_CLASS:-"hostpath"}
+    TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER: ${GUI_TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER:-""}
+    TP_AUTO_DP_ROUTE_CONTROLLER_SERVICE_DNS: ${GUI_TP_AUTO_DP_ROUTE_CONTROLLER_SERVICE_DNS:-""}
+    TP_AUTO_DP_ROUTE_INGRESS_FQDN: ${GUI_TP_AUTO_DP_ROUTE_INGRESS_FQDN:-""}
+    TP_AUTO_MCP_HUB_INGRESS_CONTROLLER: ${GUI_TP_AUTO_MCP_HUB_INGRESS_CONTROLLER:-""}
+    TP_AUTO_MCP_HUB_INGRESS_CLASS_NAME: ${GUI_TP_AUTO_MCP_HUB_INGRESS_CLASS_NAME:-""}
+    TP_AUTO_MCP_HUB_FQDN_DOMAIN: ${GUI_TP_AUTO_MCP_HUB_FQDN_DOMAIN:-""}
 
     # network policies
     TP_CREATE_NETWORK_POLICIES: ${GUI_TP_CREATE_NETWORK_POLICIES:-false}
@@ -503,10 +527,16 @@ tasks:
       cd ${TP_AUTO_SCRIPT_FOLDER}
       
       _report_file="${TP_AUTO_REPORT_PATH}/${TP_AUTO_REPORT_YAML_FILE}"
+      # PCP-28572: this task also enables Settings -> MCP Servers, so it is done only when
+      # BOTH are recorded. REPORT_OAUTH_TOKEN alone is not enough: cli-full-automation also
+      # writes it (API token), and a re-run then skipped the MCP Servers enablement for good.
+      # A Control Plane without an MCP Servers page never records ENABLE_MCP_SERVER, so there the
+      # task runs again on every pipeline run; that is deliberate (page_setting.py is idempotent),
+      # because a recorded "not available" read from a slow page would skip the enablement for good.
       if [[ -f "$_report_file" ]]; then
-        if [[ "$(yq '.ENV.REPORT_OAUTH_TOKEN' "$_report_file")" == "true" ]]; then
+        if [[ "$(yq '.ENV.REPORT_OAUTH_TOKEN' "$_report_file")" == "true" && "$(yq '.ENV.ENABLE_MCP_SERVER' "$_report_file")" == "true" ]]; then
           echo "----------------------------------------------------------------"
-          echo "OAuth Token exists. Exiting..."
+          echo "OAuth Token exists and MCP Servers are enabled. Exiting..."
           echo "----------------------------------------------------------------"
           exit 0
         else
@@ -514,7 +544,7 @@ tasks:
           cat "$_report_file"
         fi
       fi
-      
+
       echo "===== Task Name: create-oauth-token, Running file ${PYTHON_FILE_ENTRY_POINT_SETTING} ====="
       if command -v uv >/dev/null 2>&1; then
         uv run --active ${PYTHON_FILE_ENTRY_POINT_SETTING}
@@ -523,7 +553,9 @@ tasks:
       fi
       _result=$?
       echo "python return code: ${_result}"
-      exit 0
+      # PCP-28572: return the real code so that retryCount retries a failed run (e.g. a login
+      # that missed the first-login password reset) instead of finishing the task as OK.
+      exit ${_result}
 # Keep this task before cli-full-automation, create-dp and every deploy-* task; it is a pre-flight
 # for all of them and it is pointless once any of them has started.
 - condition: true

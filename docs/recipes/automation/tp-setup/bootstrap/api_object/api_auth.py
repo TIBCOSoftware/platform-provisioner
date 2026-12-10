@@ -452,9 +452,18 @@ class ApiAuth:
 
     # ----- top-level orchestrator -----
 
-    def init_cp_user(self, email, host_prefix, password):
-        """End-to-end: ensure admin token, then provision the CP subscription."""
+    def init_cp_user(self, email, host_prefix, password, after_admin_bootstrap=None):
+        """End-to-end: ensure admin token, then provision the CP subscription.
+
+        `after_admin_bootstrap` (optional, no arguments) runs between the two. The caller uses
+        it for the admin's first UI login (PCP-25534), which must come after /init (an earlier
+        admin UI login makes /init answer 403) and before the subscription: a retry of a
+        failed hook then resumes the admin bootstrap from its cache and reaches the hook
+        again, instead of re-provisioning a subscription that already exists.
+        """
         admin_token = self.ensure_admin_token()
+        if after_admin_bootstrap is not None:
+            after_admin_bootstrap()
         result = self.provision_cp_subscription(admin_token, email, host_prefix, password)
         # API path baked userRoles=["*"] into the subscription, so user is active
         # and fully permissioned without any GUI grant step.
@@ -471,7 +480,9 @@ class ApiAuth:
         Reads the CP IAT captured by `provision_cp_subscription` and:
           1. If `cp-oauth-client` lacks a cached client_id/client_secret,
              registers a new OAuth client via the IAT (single-use).
-          2. Exchanges client_credentials for an access_token.
+          2. Exchanges client_credentials for an access_token, and uses it to
+             generate the long-lived `auto-token` OAuth token (TP_AUTO_TOKEN_DURATION,
+             same as the UI path; PCP-28572).
           3. Stores the token in the `auto-token` secret consumed by tibcop
              and `Helper.get_auto_token()`.
 
@@ -519,7 +530,8 @@ class ApiAuth:
             ColorLogger.success(f"OAuth client stored in secret {ns}/{CP_OAUTH_CLIENT_SECRET}")
 
         ColorLogger.info(f"Exchanging client_credentials for access_token at {sub_url}...")
-        token = ConsoleApiClient.exchange_client_credentials(sub_url, client_id, client_secret)
+        bootstrap_token = ConsoleApiClient.exchange_client_credentials(sub_url, client_id, client_secret)
+        token = ApiAuth._generate_auto_token(sub_url, bootstrap_token)
 
         name = ENV.TP_AUTO_TOKEN_NAME
         Helper.get_command_output(f"kubectl create namespace {ns} 2>/dev/null || true")
@@ -532,6 +544,33 @@ class ApiAuth:
         ReportYaml.set(".ENV.REPORT_OAUTH_TOKEN", True)
         ReportYaml.set(".ENV.REPORT_OAUTH_TOKEN_SECRET", f"{ns}/{name}")
         return token, sub_url
+
+    @staticmethod
+    def _generate_auto_token(sub_url, bootstrap_token):
+        """Generate the long-lived `auto-token` OAuth token through the CP OAuth Access Token
+        API, using the client_credentials token only to authenticate the call.
+
+        PCP-28572: the client_credentials token itself lives 8 h (IdM default) and nothing
+        refreshes it, so storing it made every consumer 401 after 8 h (e.g. the o11y steps of
+        the post-install autorun). This generates the same token the UI path creates in
+        Settings -> OAuth Access Token, valid for TP_AUTO_TOKEN_DURATION
+        TP_AUTO_TOKEN_DURATION_UNIT. A token of the same name is revoked first, as the UI path
+        deletes it, because IdM rejects a duplicate name.
+
+        Revoke answers "may take up to 5 minutes to propagate", but that delay applies to the
+        OLD token only. Measured on CP 1.23: generate with the same name right after revoke
+        returns 200, the new token keeps answering 200 for 6+ minutes, and the old one turns
+        401 after about 5 minutes. So no wait or retry is needed between the two calls.
+        """
+        name = ENV.TP_AUTO_TOKEN_NAME
+        duration, unit = ENV.TP_AUTO_TOKEN_DURATION, ENV.TP_AUTO_TOKEN_DURATION_UNIT
+        validity = ConsoleApiClient.oauth_token_validity_seconds(duration, unit)
+        client = ConsoleApiClient(sub_url, bootstrap_token)
+        if any(isinstance(t, dict) and t.get("name") == name for t in client.list_oauth_tokens()):
+            ColorLogger.info(f"Revoking the existing OAuth token '{name}' before generating it again...")
+            client.revoke_oauth_token(name)
+        ColorLogger.info(f"Generating OAuth token '{name}' valid for {duration} {unit} at {sub_url}...")
+        return client.generate_oauth_token(name, validity)
 
     @staticmethod
     def get_subscription_url():

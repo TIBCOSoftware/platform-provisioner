@@ -69,7 +69,7 @@ class PageObjectDataPlaneSpringBoot(PageObjectDataPlane):
                         self.po_dp_config.add_storage(ENV.TP_AUTO_STORAGE_CLASS)
 
                 if Util.check_dom_visibility(self.page, storage_row_locator, 3, 6):
-                    storage_row_locator.locator('label').click()
+                    self.select_resource_row(storage_row_locator)
                     print(f"Selected '{ENV.TP_AUTO_STORAGE_CLASS}' Storage Class for {self.capability} capability")
                 else:
                     Util.exit_error(f"'{ENV.TP_AUTO_STORAGE_CLASS}' Storage Class is still not available, please check if it is provisioned in Data Plane '{dp_name}'", self.page, f"{self.capability}_provision_capability.png")
@@ -77,7 +77,7 @@ class PageObjectDataPlaneSpringBoot(PageObjectDataPlane):
             if ENV.TP_AUTO_INGRESS_OBJECT == "gateway":
                 # CP 1.17 wizard splits Ingress vs Gateway via an `ingressRouteType-GATEWAYAPI`
                 # radio. CP 1.18 dropped that radio: Ingress and Gateway entries coexist in a
-                # single Route Resource table and the row label is clicked directly. Click the
+                # single Route Resource table and the row is selected directly. Click the
                 # radio only when present.
                 gw_radio = self.page.locator('label[for="ingressRouteType-GATEWAYAPI"]')
                 if gw_radio.is_visible():
@@ -108,7 +108,7 @@ class PageObjectDataPlaneSpringBoot(PageObjectDataPlane):
                             )
 
                 if Util.check_dom_visibility(self.page, self.page.locator(ingress_table_sel).first.locator('tr', has=self.page.locator('td', has_text=route_resource_name)), 3, 6):
-                    self.page.locator(ingress_table_sel).first.locator('tr', has=self.page.locator('td', has_text=route_resource_name)).locator('label').click()
+                    self.select_resource_row(self.page.locator(ingress_table_sel).first.locator('tr', has=self.page.locator('td', has_text=route_resource_name)))
                     print(f"Selected '{route_resource_name}' Ingress/Route for SpringBoot capability")
                 else:
                     Util.exit_error(f"'{route_resource_name}' Ingress/Route is still not available, please check if it is provisioned in Data Plane '{dp_name}'", self.page, f"{self.capability}_provision_capability.png")
@@ -258,8 +258,7 @@ class PageObjectDataPlaneSpringBoot(PageObjectDataPlane):
         self.page.locator("ul.pl-secondarynav__menu .is-active a", has_text="Upload").wait_for(state="visible")
         print("SpringBoot 'App Build & Deploy' Step 1: 'Upload' page is loaded")
         file_path = Helper.get_app_file_fullpath(app_file_name, ENV.TP_AUTO_APP_RELEASE_REPO, ENV.TP_AUTO_APP_RELEASE_TAG)
-        self.page.locator('input[type="file"]').evaluate("(input) => input.style.display = 'block'")
-
+        # PCP-25435: set_input_files() needs no visibility — no page.evaluate() (CSP-unsafe) needed.
         self.page.locator('input[type="file"]').set_input_files(file_path)
         print(f"Selected file: {file_path}")
         self.page.locator('.fileUploaded .file-name', has_text=app_file_name).wait_for(state="visible")
@@ -355,7 +354,7 @@ class PageObjectDataPlaneSpringBoot(PageObjectDataPlane):
 
         self.goto_dataplane(dp_name)
         print(f"Checking if SpringBoot app '{app_name}' is in dataplane {dp_name}.")
-        if self.page.locator("apps-list td.app-name a", has_text=app_name).is_visible():
+        if self.page.locator(self.selector_app_name_link(), has_text=self.app_name_text(app_name)).first.is_visible():
             ColorLogger.success(f"SpringBoot app '{app_name}' in dataplane {dp_name} is already deployed.")
             ReportYaml.set_capability_app(dp_name, capability, app_name)
             return
@@ -401,7 +400,7 @@ class PageObjectDataPlaneSpringBoot(PageObjectDataPlane):
             Util.exit_error(f"SpringBoot app {app_name} dialog 'Deploy App Build' does not popup.", self.page, "springboot_app_deploy.png")
 
         print(f"Waiting for SpringBoot app '{app_name}' is deployed...")
-        if Util.check_dom_visibility(self.page, self.page.locator("apps-list td.app-name a", has_text=app_name), 5, 120):
+        if Util.check_dom_visibility(self.page, self.page.locator(self.selector_app_name_link(), has_text=self.app_name_text(app_name)).first, 5, 120):
             ColorLogger.success(f"Deploy SpringBoot app '{app_name}' in namespace {dp_name_space} Successfully")
             ReportYaml.set_capability_app(dp_name, capability, app_name)
         else:
@@ -474,8 +473,16 @@ class PageObjectDataPlaneSpringBoot(PageObjectDataPlane):
 
             print(f"Waiting for app '{app_name}' status is Running...")
             if Util.check_dom_visibility(self.page, self.page.locator(self.selector_header_app_action_btn(), has_text="Stop"), 15, 240, True):
-                app_status = self.get_app_status()
-                ColorLogger.success(f"SpringBoot app '{app_name}' status is '{app_status}' now.")
+                # PCP-25468: POLL, do not read once. The Stop button appearing is an immediate
+                # reaction to the click, not evidence the app started - see
+                # PageObjectGlobal.wait_for_app_status_running for the measured case.
+                app_status = self.wait_for_app_status_running(app_name)
+                if self.app_status_is_running(app_status):
+                    ColorLogger.success(f"SpringBoot app '{app_name}' status is '{app_status}' now.")
+                else:
+                    Util.warning_screenshot(
+                        f"SpringBoot app '{app_name}' did not reach 'Running': status is '{app_status}'.",
+                        self.page, "springboot_app_start.png")
                 ReportYaml.set_capability_app_info(dp_name, capability, app_name, "status", app_status)
             else:
                 Util.warning_screenshot(f"Wait too long to scale SpringBoot app '{app_name}'.", self.page, "springboot_app_start.png")

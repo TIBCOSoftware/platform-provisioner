@@ -43,7 +43,7 @@ meta:
 
     # cluster
     TP_CLUSTER_NAME: ${GUI_TP_CLUSTER_NAME:-tp-cluster}
-    TP_CLUSTER_VERSION: ${GUI_TP_CLUSTER_VERSION:-1.35}
+    TP_CLUSTER_VERSION: ${GUI_TP_CLUSTER_VERSION:-1.37}
     TP_CLUSTER_REGION: ${GUI_GCP_REGION:-us-west1}
     TP_AUTHORIZED_IP: ${GUI_TP_AUTHORIZED_IP} # your ip x.x.x.x/32
     TP_CLUSTER_VPC_CIDR: ${GUI_TP_CLUSTER_VPC_CIDR:-"10.0.0.0/20"}
@@ -69,6 +69,7 @@ meta:
     # gateway api
     TP_GATEWAY_API: ${GUI_TP_GATEWAY_API:-"disabled"} # set to disabled to disable gateway api
     TP_INSTALL_GATEWAY_API: $([[ "$TP_GATEWAY_API" == "standard" ]] && echo "true" || echo "false")
+    TP_EXTERNAL_DNS_SOURCES: $([[ "$TP_GATEWAY_API" != "disabled" ]] && echo "[ingress,service,gateway-httproute]" || echo "[ingress,service]")
     TP_GATEWAY_CLASS_NAME: ${GUI_TP_GATEWAY_CLASS_NAME:-"gke-l7-regional-external-managed"}
     TP_GATEWAY_NAMESPACE: ${GUI_TP_GATEWAY_NAMESPACE:-"gateway-system"}
 
@@ -76,7 +77,7 @@ meta:
     TP_ES_RELEASE_NAME: "dp-config-es" # name of dp-config-es release name
     # elasticsearch
     TP_DEPLOY_ES: "true" # set to true to deploy elasticsearch
-    TP_CONFIG_ES_VERSION: "8.17.3" # version of elasticsearch
+    TP_CONFIG_ES_VERSION: "9.5.3" # version of elasticsearch
     TP_CONFIG_ES_KIBANA_COUNT: "0" # number of kibana instances
     TP_DEPLOY_ES_INGRESS: "true" # set to true to deploy elasticsearch ingress
     TP_DEPLOY_KIBANA: "true" # set to true to deploy kibana
@@ -229,10 +230,7 @@ helmCharts:
         - "--ingress-class=${TP_INGRESS_CLASS}"
         - "--gateway-namespace=${TP_GATEWAY_NAMESPACE}"
       provider: google
-      sources:
-        - ingress
-        - service
-        - gateway-httproute
+      sources: ${TP_EXTERNAL_DNS_SOURCES}
   cluster:
     names:
       - ${TP_CLUSTER_NAME}
@@ -311,7 +309,7 @@ helmCharts:
 - condition: ${TP_INSTALL_TRAEFIK_INGRESS}
   name: traefik
   namespace: ${TP_INGRESS_NAMESPACE}
-  version: "34.4.1" # release: https://github.com/traefik/traefik-helm-chart/releases
+  version: "41.6.0" # release: https://github.com/traefik/traefik-helm-chart/releases
   repo:
     helm:
       url: https://traefik.github.io/charts
@@ -321,7 +319,8 @@ helmCharts:
       hub:  # for hub
         enabled: false
       service:  # for external-dns
-        type: ${TP_INGRESS_SERVICE_TYPE}
+        spec:
+          type: ${TP_INGRESS_SERVICE_TYPE}
       ingressClass:
         name: traefik
       ingressRoute: # for dashboard
@@ -446,7 +445,7 @@ helmCharts:
     timeout: 1h
     labels: "layer=2"
 - name: eck-operator
-  version: 2.16.1 # release: https://artifacthub.io/packages/helm/elastic/eck-operator
+  version: 3.5.0 # release: https://artifacthub.io/packages/helm/elastic/eck-operator
   condition: ${TP_INSTALL_O11Y}
   repo:
     helm:
@@ -508,7 +507,7 @@ helmCharts:
     createNamespace: true
     labels: "layer=2"
 - name: kube-prometheus-stack
-  version: "69.3.3" # release: https://artifacthub.io/packages/helm/prometheus-community/kube-prometheus-stack
+  version: "91.8.2" # release: https://artifacthub.io/packages/helm/prometheus-community/kube-prometheus-stack
   condition: ${TP_INSTALL_O11Y}
   repo:
     helm:
@@ -516,9 +515,13 @@ helmCharts:
   values:
     keepPrevious: true
     content: |
+      crds:
+        upgradeJob:
+          enabled: true
       grafana:
-        plugins:
-          - grafana-piechart-panel
+        # grafana-piechart-panel is an Angular plugin and does not load on
+        # Grafana 13 (bundled from chart 84+).
+        plugins: []
         ingress:
           enabled: true
           ingressClassName: ${TP_INGRESS_CLASS}
@@ -527,6 +530,10 @@ helmCharts:
         adminPassword: ${TP_GRAFANA_ADMIN_PASSWORD}
       prometheus:
         prometheusSpec:
+          # pin the Prometheus server to the 3.13 LTS line; chart 91.8.2 defaults
+          # to the non-LTS v3.14.0. Operator v0.94.1 supports 3.13.x.
+          image:
+            tag: v3.13.4-distroless
           enableRemoteWriteReceiver: true
           remoteWriteDashboards: true
           additionalScrapeConfigs:

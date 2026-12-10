@@ -98,7 +98,7 @@ class PageObjectAuth(PageObjectGlobal):
                 new_page.fill("#user-email", ENV.CP_ADMIN_EMAIL)
                 new_page.fill("#user-password", temp_admin_password)
                 new_page.locator("#user-login-btn").click()
-                print(f"Filled Admin User Email: {ENV.CP_ADMIN_EMAIL}, Password: {temp_admin_password}, then clicked 'Sign in' button")
+                print(f"Filled Admin User Email: {ENV.CP_ADMIN_EMAIL}, Password: ***, then clicked 'Sign in' button")
                 if not self.reset_password_on_first_login(new_page, ENV.CP_ADMIN_PASSWORD, label="admin"):
                     Util.exit_error("Reset Password page is not visible.", new_page, "active_user_in_mail_3.png")
                 ColorLogger.info("=== This is the new step to active admin in mail from CP 1.10.0. ===")
@@ -136,9 +136,23 @@ class PageObjectAuth(PageObjectGlobal):
         the welcome page. Returns True if a reset was performed, False if it wasn't shown
         (already-active account). DOM: #passwordInput, #confirmPasswordInput,
         #ta-sign-in-button (text 'Reset Password', disabled until both pass the policy).
+
+        PCP-28572: the redirect from the subscription login to the admin host's reset
+        page can fail and leave Chromium on its own error page (chrome-error://), which
+        never navigates on by itself. That page is reloaded, as a user would, instead of
+        being polled until the wait runs out; before, the reset was missed and the
+        caller reported "not login". At most 3 reloads are made, so
+        a host that stays unreachable ends the wait in minutes rather than retrying for
+        the whole poll. The form is also waited for until it is visible before it is
+        filled: it can be in the DOM while the page is still loading, and a bare fill
+        then timed out after 30 s without saying why. A form that never becomes visible
+        raises a plain exception (as the fill timeout did), so probe callers such as
+        is_admin_user_exist() still turn it into False.
         """
+        max_error_page_reloads = 3
+        error_page_reloads = 0
         reset_present = self._reset_form_present(page)
-        for _ in range(80):  # poll up to ~40s for the slow forced-reset redirect
+        for _ in range(80):  # poll up to ~40s (plus at most 3 reloads) for the slow forced-reset redirect
             if reset_present:
                 break
             try:
@@ -151,10 +165,22 @@ class PageObjectAuth(PageObjectGlobal):
             # Already authenticated (admin/DP user landed on its app) -> no reset needed.
             if "/admin/app" in url or "/cp/app" in url:
                 return False
+            if url.startswith("chrome-error://") and error_page_reloads < max_error_page_reloads:
+                error_page_reloads += 1
+                print(f"Browser error page while waiting for the {label} reset page, "
+                      f"reload {error_page_reloads}/{max_error_page_reloads}")
+                try:
+                    Util.refresh_page(page)
+                except Exception as e:
+                    ColorLogger.warning(f"Reload of the browser error page failed: {e}")
             page.wait_for_timeout(500)
             reset_present = self._reset_form_present(page)
         if not reset_present:
             return False
+        if not Util.check_dom_visibility(page, page.locator("#passwordInput"), 2, 60):
+            message = f"The first-login 'Reset Password' form for {label} did not become visible."
+            Util.warning_screenshot(message, page, "reset_password_form")
+            raise Exception(message)
         page.fill("#passwordInput", password)
         page.fill("#confirmPasswordInput", password)
         Util.click_button_until_enabled(page, page.locator("#ta-sign-in-button", has_text="Reset Password"))
@@ -234,9 +260,9 @@ class PageObjectAuth(PageObjectGlobal):
         self.page.fill("#user-email", ENV.CP_ADMIN_EMAIL)
         self.page.fill("#usr-password", ENV.CP_ADMIN_PASSWORD)
         self.page.locator("#user-login-btn").click()
-        print(f"Filled Admin User Email: {ENV.CP_ADMIN_EMAIL}, Password: {ENV.CP_ADMIN_PASSWORD}, then clicked 'Sign in' button")
+        print(f"Filled Admin User Email: {ENV.CP_ADMIN_EMAIL}, Password: ***, then clicked 'Sign in' button")
         if self.page.locator("#toastr401", has_text="Invalid username or password").is_visible():
-            ColorLogger.warning(f"Admin user {ENV.CP_ADMIN_EMAIL}, {ENV.CP_ADMIN_PASSWORD} login failed.")
+            ColorLogger.warning(f"Admin user {ENV.CP_ADMIN_EMAIL} login failed.")
             return False
 
         # Handle the forced first-login password reset (used with chart adminInitialPassword).
@@ -255,7 +281,7 @@ class PageObjectAuth(PageObjectGlobal):
 
         print(f"Waiting for admin {ENV.CP_ADMIN_EMAIL} welcome page.")
         if not Util.check_dom_visibility(self.page, self.page.locator(".pcp-page-title", has_text="Welcome"), 3, 6):
-            ColorLogger.warning(f"Admin user {ENV.CP_ADMIN_EMAIL}, {ENV.CP_ADMIN_PASSWORD} login failed, did not see welcome page.")
+            ColorLogger.warning(f"Admin user {ENV.CP_ADMIN_EMAIL} login failed, did not see welcome page.")
             return False
 
         self.page.locator(".pcp-page-title", has_text="Welcome").wait_for(state="visible")
@@ -435,7 +461,7 @@ class PageObjectAuth(PageObjectGlobal):
 
         except Exception as e:
             ColorLogger.warning(f"An error occurred while accessing: {e}")
-            ColorLogger.warning(f"An error occurred while verify host prefix in {ENV.TP_AUTO_LOGIN_URL}: {ENV.DP_USER_EMAIL}, {ENV.DP_USER_PASSWORD}")
+            ColorLogger.warning(f"An error occurred while verify host prefix in {ENV.TP_AUTO_LOGIN_URL}: {ENV.DP_USER_EMAIL}")
             return False
 
     def is_admin_user_exist(self):
@@ -453,12 +479,12 @@ class PageObjectAuth(PageObjectGlobal):
                 return False
         except Exception as e:
             ColorLogger.warning(f"An error occurred while accessing: {e}")
-            ColorLogger.warning(f"An error occurred while verify admin user in {ENV.TP_AUTO_ADMIN_URL}: {ENV.CP_ADMIN_EMAIL}, {ENV.CP_ADMIN_PASSWORD}")
+            ColorLogger.warning(f"An error occurred while verify admin user in {ENV.TP_AUTO_ADMIN_URL}: {ENV.CP_ADMIN_EMAIL}")
             return False
 
     def login(self, _retry_after_reset=False):
         ColorLogger.info(f"Navigating to login page {ENV.TP_AUTO_LOGIN_URL}...")
-        self.page.goto(ENV.TP_AUTO_LOGIN_URL)
+        Util.goto_with_retry(self.page, ENV.TP_AUTO_LOGIN_URL)
         print("Wait for login page is visible...")
         if not Util.check_dom_visibility(self.page, self.page.locator("#ta-sign-in-button"), 3, 9, True):
             ColorLogger.warning(f"Unable to load login page {ENV.TP_AUTO_LOGIN_URL}")
@@ -472,9 +498,9 @@ class PageObjectAuth(PageObjectGlobal):
         self.page.fill("#user-email", ENV.DP_USER_EMAIL)
         self.page.fill("#usr-password", ENV.DP_USER_PASSWORD)
         self.page.click("#user-login-btn")
-        print(f"Filled User Email: {ENV.DP_USER_EMAIL}, Password: {ENV.DP_USER_PASSWORD}, then clicked 'Sign in' button")
+        print(f"Filled User Email: {ENV.DP_USER_EMAIL}, Password: ***, then clicked 'Sign in' button")
         if self.page.locator("#toastr401", has_text="Invalid username or password").is_visible():
-            ColorLogger.warning(f"User {ENV.DP_USER_EMAIL}, {ENV.DP_USER_PASSWORD} login {ENV.TP_AUTO_LOGIN_URL} failed.")
+            ColorLogger.warning(f"User {ENV.DP_USER_EMAIL} login {ENV.TP_AUTO_LOGIN_URL} failed.")
             return False
 
         # Handle the forced first-login password reset (used with API initialPassword).

@@ -322,22 +322,77 @@ class Util:
         page.reload()
         page.wait_for_load_state()
 
+    # PCP-29359: the automation's Chromium runs on the k3s host network. Every new pod makes CNI
+    # add a veth link to cni0; Chromium's NetworkChangeNotifier sees it and aborts in-flight
+    # requests with net::ERR_NETWORK_CHANGED. That is an environment blip, not a CP failure, so
+    # navigations are retried for THIS error only - any other navigation error still raises at once.
+    NETWORK_CHANGED_MARKER = "ERR_NETWORK_CHANGED"
+
+    @staticmethod
+    def is_network_changed_error(error):
+        """Whether a Playwright navigation error was caused by a host network change."""
+        return Util.NETWORK_CHANGED_MARKER in str(error)
+
+    @staticmethod
+    def _navigate_with_retry(page, label, navigate, max_attempts=3, backoff_ms=2000):
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return navigate()
+            except Exception as e:
+                if not Util.is_network_changed_error(e) or attempt >= max_attempts:
+                    raise
+                delay = backoff_ms * attempt
+                ColorLogger.warning(
+                    f"{label} aborted by {Util.NETWORK_CHANGED_MARKER} (attempt {attempt}/{max_attempts}); "
+                    f"retrying in {delay} ms")
+                page.wait_for_timeout(delay)
+        return None  # unreachable: the last attempt returns or raises
+
+    @staticmethod
+    def goto_with_retry(page, url, max_attempts=3, backoff_ms=2000, **kwargs):
+        """page.goto(url, **kwargs), retried only on net::ERR_NETWORK_CHANGED (PCP-29359)."""
+        return Util._navigate_with_retry(
+            page, f"Page.goto {url}", lambda: page.goto(url, **kwargs), max_attempts, backoff_ms)
+
+    @staticmethod
+    def reload_with_retry(page, max_attempts=3, backoff_ms=2000, **kwargs):
+        """page.reload(**kwargs), retried only on net::ERR_NETWORK_CHANGED (PCP-29359)."""
+        return Util._navigate_with_retry(
+            page, f"Page.reload {page.url}", lambda: page.reload(**kwargs), max_attempts, backoff_ms)
+
+    @staticmethod
+    def check_dom_visibility_or_reload(page, locator_factory, interval, max_wait):
+        """check_dom_visibility, and if the element never shows, reload the page ONCE and check again.
+
+        A request aborted by ERR_NETWORK_CHANGED can drop an MFE chunk or shell script, leaving
+        the page white; a reload recovers it (PCP-29359). A page that is still missing the
+        element after the reload is a real failure, so the caller still exits with its error.
+        `locator_factory` is called for each check so the locator is re-queried after the reload.
+        """
+        if Util.check_dom_visibility(page, locator_factory(), interval, max_wait):
+            return True
+        ColorLogger.warning(f"Page did not render the expected element; reloading once: {page.url}")
+        Util.reload_with_retry(page, wait_until="domcontentloaded")
+        return Util.check_dom_visibility(page, locator_factory(), interval, max_wait)
+
     @staticmethod
     def set_cp_env():
         ReportYaml.set(".ENV.CP_MAIL_URL", ENV.TP_AUTO_MAIL_URL)
         ReportYaml.set(".ENV.CP_ADMIN_URL", ENV.TP_AUTO_ADMIN_URL)
         ReportYaml.set(".ENV.CP_ADMIN_USER", ENV.CP_ADMIN_EMAIL)
-        ReportYaml.set(".ENV.CP_ADMIN_PASSWORD", ENV.CP_ADMIN_PASSWORD)
+        # Credentials are deliberately NOT written to report.yaml. They used to be
+        # (.ENV.CP_ADMIN_PASSWORD / .ENV.CP_PASSWORD / .ENV.ELASTIC_PASSWORD /
+        # .ENV.PROMETHEUS_PASSWORD), which persisted them to disk, so clearing a log did
+        # not clear them. Nothing read them back: ReportYaml exposes only a generic
+        # get(key), and the sole .ENV.* read in the codebase is .ENV.REPORT_USER_PERMISSION
+        # in po_user_management.py. Do not re-add them -- PCP-25634.
         ReportYaml.set(".ENV.CP_URL", ENV.TP_AUTO_LOGIN_URL)
         ReportYaml.set(".ENV.CP_USER", ENV.DP_USER_EMAIL)
-        ReportYaml.set(".ENV.CP_PASSWORD", ENV.DP_USER_PASSWORD)
         ReportYaml.set(".ENV.ELASTIC_URL", ENV.TP_AUTO_ELASTIC_URL)
         ReportYaml.set(".ENV.KIBANA_URL", ENV.TP_AUTO_KIBANA_URL)
         ReportYaml.set(".ENV.ELASTIC_USER", ENV.TP_AUTO_ELASTIC_USER)
-        ReportYaml.set(".ENV.ELASTIC_PASSWORD", ENV.TP_AUTO_ELASTIC_PASSWORD)
         ReportYaml.set(".ENV.PROMETHEUS_URL", ENV.TP_AUTO_PROMETHEUS_URL)
         ReportYaml.set(".ENV.PROMETHEUS_USER", ENV.TP_AUTO_PROMETHEUS_USER)
-        ReportYaml.set(".ENV.PROMETHEUS_PASSWORD", ENV.TP_AUTO_PROMETHEUS_PASSWORD)
         # ReportYaml.sort_yaml_order()
 
     @staticmethod
@@ -390,6 +445,17 @@ class Util:
             print("KUBECONFIG: ", ENV.TP_AUTO_KUBECONFIG)
 
     @staticmethod
+    def secret_for_log(value):
+        """A password as print_env_info shows it: "***" (PCP-25634), or the value itself when the
+        pod opts in with TP_AUTO_GET_ENV_EXPOSE_SECRETS=true — the dev-only switch that already
+        makes /get_env pre-fill the same passwords (server.py), so the "Show Current Environment"
+        log matches the page (PCP-27736). Read from the pod env at call time; a request cannot set
+        it (server.py blocks it from the child env)."""
+        if os.environ.get("TP_AUTO_GET_ENV_EXPOSE_SECRETS", "").strip().lower() == "true":
+            return "" if value is None else str(value)
+        return "***"
+
+    @staticmethod
     def print_env_info(is_print_auth=True, is_print_dp=True):
         str_num = 90
         col_space = 30
@@ -413,11 +479,11 @@ class Util:
             print("-" * str_num)
             print(f"{'CP Admin URL:':<{col_space}}{ENV.TP_AUTO_ADMIN_URL} {'√' if Util.is_url_accessible(ENV.TP_AUTO_ADMIN_URL) else 'X'}")
             print(f"{'Admin Email:':<{col_space}}{ENV.CP_ADMIN_EMAIL}")
-            print(f"{'Admin Password:':<{col_space}}{ENV.CP_ADMIN_PASSWORD}")
+            print(f"{'Admin Password:':<{col_space}}{Util.secret_for_log(ENV.CP_ADMIN_PASSWORD)}")
             print("-" * str_num)
             print(f"{'CP Login URL:':<{col_space}}{ENV.TP_AUTO_LOGIN_URL} {'√' if Util.is_url_accessible(ENV.TP_AUTO_LOGIN_URL) else 'X'}")
             print(f"{'User Email:':<{col_space}}{ENV.DP_USER_EMAIL}")
-            print(f"{'User Password:':<{col_space}}{ENV.DP_USER_PASSWORD}")
+            print(f"{'User Password:':<{col_space}}{Util.secret_for_log(ENV.DP_USER_PASSWORD)}")
         if is_print_dp:
             print("-" * str_num)
             print(f"{'Elastic/Kibana/Prometheus Credentials': ^{str_num}}")
@@ -425,13 +491,13 @@ class Util:
             print(f"{'Elastic URL:':<{col_space}}{ENV.TP_AUTO_ELASTIC_URL}")
             print(f"{'Kibana URL:':<{col_space}}{ENV.TP_AUTO_KIBANA_URL}")
             print(f"{'User Name:':<{col_space}}{ENV.TP_AUTO_ELASTIC_USER}")
-            print(f"{'User Password:':<{col_space}}{ENV.TP_AUTO_ELASTIC_PASSWORD}")
+            print(f"{'User Password:':<{col_space}}{Util.secret_for_log(ENV.TP_AUTO_ELASTIC_PASSWORD)}")
             print("-" * str_num)
             print(f"{'Prometheus URL:':<{col_space}}{ENV.TP_AUTO_PROMETHEUS_URL}")
             if ENV.TP_AUTO_PROMETHEUS_USER != "":
                 print(f"{'User Name:':<{col_space}}{ENV.TP_AUTO_PROMETHEUS_USER}")
             if ENV.TP_AUTO_PROMETHEUS_PASSWORD != "":
-                print(f"{'User Password:':<{col_space}}{ENV.TP_AUTO_PROMETHEUS_PASSWORD}")
+                print(f"{'User Password:':<{col_space}}{Util.secret_for_log(ENV.TP_AUTO_PROMETHEUS_PASSWORD)}")
             print("-" * str_num)
 
             # Label overrides for known dataplane fields (key -> (label, display_value))
@@ -676,14 +742,50 @@ class Util:
         return False
 
     @staticmethod
-    def click_button_until_enabled(page, button_selector):
+    def click_button_until_enabled(page, button_selector, interval=1, max_wait=30):
+        """Click a button once it is enabled, polling is_enabled() — never evaluates JS.
+
+        Replaces a prior `page.wait_for_function("(button) => !button.disabled", ...)`,
+        which compiles and runs a STRING as JavaScript in the page. That raises
+        `EvalError: Refused to evaluate a string as JavaScript because 'unsafe-eval' is
+        not an allowed source of script` on any CP whose CSP omits 'unsafe-eval'
+        (PCP-25435) — by construction, so no retry could ever get past it.
+        `is_enabled()` is a plain Playwright locator query over CDP, not page-context
+        eval, so it works under any CSP. It also drops the `element_handle()` call the
+        old predicate's `arg=` needed, which was itself a prior failure mode: a locator
+        that resolved to nothing produced a None handle and burned the full timeout on
+        a null arg (PCP-21143/PCP-22575).
+
+        Reads immediately, before any sleep: most buttons this is called on are already
+        enabled (e.g. the Fresco wizard's forward button is never disabled — it
+        validates on click instead), so unlike check_dom_enabled's async-field caller, a
+        blind leading wait here would be pure cost on the common path. Falls through to
+        click() even if the poll is exhausted — Playwright's own actionability wait on
+        click() is the final, authoritative check, and raises its native TimeoutError
+        exactly as a bare click() would, so no caller needs to handle a new exception type.
+
+        Each is_enabled() call passes an explicit `timeout=interval*1000`. Without it,
+        is_enabled() falls back to Playwright's own default actionability timeout
+        (30000ms) whenever the locator fails to resolve on a given attempt — silently
+        turning a nominal interval=1s tick into ~31s, independent of this helper's own
+        interval/max_wait bookkeeping (observed on ins-syan-a73-mustck: the real
+        Playwright error was `Locator.is_enabled: Timeout 30000ms exceeded`; PCP-25435
+        follow-up).
+        """
         button_selector.wait_for(state="visible")
-        page.wait_for_function(
-            """
-            (button) => !button.disabled
-            """,
-            arg=button_selector.element_handle()
-        )
+        interval = max(1, interval)
+        total_attempts = max(1, -(-max_wait // interval))
+        poll_timeout_ms = interval * 1000
+        for attempt in range(total_attempts):
+            try:
+                if button_selector.is_enabled(timeout=poll_timeout_ms):
+                    print("Button is now enabled.")
+                    break
+            except Exception as e:
+                print(f"is_enabled() not resolvable yet ({e}); will retry...")
+            if attempt < total_attempts - 1:
+                print(f"Button not enabled yet (attempt {attempt + 1}/{total_attempts}); waiting {interval}s...")
+                page.wait_for_timeout(interval * 1000)
         button_selector.click()
 
     @staticmethod

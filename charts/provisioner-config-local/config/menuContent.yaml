@@ -61,7 +61,7 @@ menuConfig:
     - label: "Register Data Plane"
       items:
       - label: "Register Production DP"
-        url: "/pipelines/generic-runner?title=dp-register-production-dp"
+        url: "/pipelines/generic-runner-tester?title=dp-register-production-dp"
         config: pp-register-dp-prod.yaml
       - label: "Register Private DP"
         url: "/pipelines/generic-runner?title=dp-register-private-dp"

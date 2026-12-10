@@ -305,7 +305,7 @@ def test_no_build_at_all_goes_on_to_create_one(no_side_effects):
 
 def _deployable_page(count):
     page = _page_with_builds(count)
-    page.hide("apps-list td.app-name a")                          # app not deployed yet
+    page.hide("apps-list .app-name a")                            # app not deployed yet
     page.hide('flogo-tp-pl-icon[icon="pl-icon-critical-error"]')  # deploy does not error
     return page
 

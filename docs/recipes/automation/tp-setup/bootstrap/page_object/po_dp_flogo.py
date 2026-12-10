@@ -101,7 +101,7 @@ class PageObjectDataPlaneFlogo(PageObjectDataPlane):
                         self.po_dp_config.add_storage(ENV.TP_AUTO_STORAGE_CLASS)
 
                 if Util.check_dom_visibility(self.page, storage_row_locator, 3, 6):
-                    storage_row_locator.first.locator('label').click()
+                    self.select_resource_row(storage_row_locator.first)
                     print(f"Selected '{ENV.TP_AUTO_STORAGE_CLASS}' Storage Class for {self.capability} capability")
                 else:
                     Util.exit_error(f"'{ENV.TP_AUTO_STORAGE_CLASS}' Storage Class is still not available, please check if it is provisioned in Data Plane '{dp_name}'", self.page, f"{self.capability}_provision_capability.png")
@@ -109,7 +109,7 @@ class PageObjectDataPlaneFlogo(PageObjectDataPlane):
             if ENV.TP_AUTO_INGRESS_OBJECT == "gateway":
                 # CP 1.17 wizard splits Ingress vs Gateway via an `ingressRouteType-GATEWAYAPI`
                 # radio. CP 1.18 dropped that radio: Ingress and Gateway entries coexist in a
-                # single Route Resource table and the row label is clicked directly. Click the
+                # single Route Resource table and the row is selected directly. Click the
                 # radio only when present.
                 gw_radio = self.page.locator('label[for="ingressRouteType-GATEWAYAPI"]')
                 if gw_radio.is_visible():
@@ -140,7 +140,7 @@ class PageObjectDataPlaneFlogo(PageObjectDataPlane):
                             )
 
                 if Util.check_dom_visibility(self.page, self.page.locator(ingress_table_sel).first.locator('tr', has=self.page.locator('td', has_text=route_resource_name)), 3, 6):
-                    self.page.locator(ingress_table_sel).first.locator('tr', has=self.page.locator('td', has_text=route_resource_name)).locator('label').click()
+                    self.select_resource_row(self.page.locator(ingress_table_sel).first.locator('tr', has=self.page.locator('td', has_text=route_resource_name)))
                     print(f"Selected '{route_resource_name}' Ingress/Route for Flogo capability")
                 else:
                     Util.exit_error(f"'{route_resource_name}' Ingress/Route is still not available, please check if it is provisioned in Data Plane '{dp_name}'", self.page, f"{self.capability}_provision_capability.png")
@@ -363,8 +363,7 @@ class PageObjectDataPlaneFlogo(PageObjectDataPlane):
         self.page.locator("ul.items .is-active .step-text", has_text="Upload Files").wait_for(state="visible")
         print("Flogo 'App Build & Deploy' Step 1: 'Upload Files' page is loaded")
         file_path = Helper.get_app_file_fullpath(app_file_name)
-        self.page.locator('input[type="file"]').evaluate("(input) => input.style.display = 'block'")
-    
+        # PCP-25435: set_input_files() needs no visibility — no page.evaluate() (CSP-unsafe) needed.
         self.page.locator('input[type="file"]').set_input_files(file_path)
         print(f"Selected file: {file_path}")
         self.page.locator('app-upload-file .dropzone-file-name', has_text=app_file_name).wait_for(state="visible")
@@ -489,7 +488,7 @@ class PageObjectDataPlaneFlogo(PageObjectDataPlane):
 
         self.goto_dataplane(dp_name)
         print(f"Checking if {self.capability} app '{app_name}' is in dataplane {dp_name}.")
-        if self.page.locator("apps-list td.app-name a", has_text=app_name).is_visible():
+        if self.page.locator(self.selector_app_name_link(), has_text=self.app_name_text(app_name)).first.is_visible():
             ColorLogger.success(f"Flogo app '{app_name}' in dataplane {dp_name} is already deployed.")
             ReportYaml.set_capability_app(dp_name, capability, app_name)
             return
@@ -553,7 +552,7 @@ class PageObjectDataPlaneFlogo(PageObjectDataPlane):
             print(f"Clicked menu navigator Data Plane '{dp_name}', go back to Data Plane detail page")
     
         print(f"Waiting for Flogo app '{app_name}' is deployed...")
-        if Util.check_dom_visibility(self.page, self.page.locator("apps-list td.app-name a", has_text=app_name), 10, 120):
+        if Util.check_dom_visibility(self.page, self.page.locator(self.selector_app_name_link(), has_text=self.app_name_text(app_name)).first, 10, 120):
             ColorLogger.success(f"Deploy Flogo app '{app_name}' in namespace {dp_name_space} Successfully")
             ReportYaml.set_capability_app(dp_name, capability, app_name)
         else:
@@ -658,8 +657,18 @@ class PageObjectDataPlaneFlogo(PageObjectDataPlane):
     
             print(f"Waiting for app '{app_name}' status is Running...")
             if Util.check_dom_visibility(self.page, self.page.locator(self.selector_header_app_action_btn(), has_text="Stop"), 15, 180, True):
-                app_status = self.get_app_status()
-                ColorLogger.success(f"Flogo app '{app_name}' status is '{app_status}' now.")
+                # PCP-25468: POLL, do not read once. The Stop button appearing is an immediate
+                # reaction to the click, not evidence the app started - see
+                # PageObjectGlobal.wait_for_app_status_running for the measured case.
+                app_status = self.wait_for_app_status_running(app_name)
+                if self.app_status_is_running(app_status):
+                    ColorLogger.success(f"Flogo app '{app_name}' status is '{app_status}' now.")
+                else:
+                    Util.warning_screenshot(
+                        f"Flogo app '{app_name}' did not reach 'Running': status is '{app_status}'.",
+                        self.page, "flogo_app_start.png")
+                # Recorded either way: a report that stays silent on failure cannot tell a later
+                # reader "the step never ran" from "the step ran and the app was Stopped".
                 ReportYaml.set_capability_app_info(dp_name, capability, app_name, "status", app_status)
             else:
                 Util.warning_screenshot(f"Wait too long to scale Flogo app '{app_name}'.", self.page, "flogo_app_start.png")

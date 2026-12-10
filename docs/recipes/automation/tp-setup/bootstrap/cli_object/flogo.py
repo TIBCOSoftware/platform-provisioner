@@ -70,6 +70,22 @@ class TibcopFlogo:
     BUILD_IN_PROGRESS_STATUSES = ("queued", "building", "pending", "running",
                                   "inprogress", "in progress", "started")
 
+    # How long to wait for the FLOGO capability to answer requests before provisioning
+    # the connector (PCP-25525). On a fresh DataPlane the flogoprovisioner Deployment is
+    # created a minute or two AFTER the capability's Helm release, and its chart has no
+    # readinessProbe, so "pod Running" is not a readiness signal: until it serves, every
+    # flogo:* call comes back 503 "No server is available to handle this request".
+    CAPABILITY_READY_TIMEOUT = 600
+    CAPABILITY_READY_INTERVAL = 10
+    # Per-probe cap: list-flogo-versions is one short API call, so a probe still running
+    # after this long is hung, not slow.
+    CAPABILITY_PROBE_TIMEOUT = 60
+
+    # tibcop's final status line when list-flogo-versions reached the provisioner. With
+    # no Flogo version provisioned yet (every cold start) this line on stderr is the
+    # ONLY output - there is no JSON at all. See is_catalog_response.
+    VERSIONS_FETCHED_MARKER = re.compile(r"✔\s*Fetching provisioned flogo versions", re.IGNORECASE)
+
     def __init__(self, base: TibcopBase, version_api=None, capability=None, app=None):
         """
         Initialize Flogo handler.
@@ -166,20 +182,139 @@ class TibcopFlogo:
             ColorLogger.error(f"Error processing Flogo versions: {e}")
             return None
 
-    def provision_version(self, dp_name, flogo_version, other_args=None):
+    def is_catalog_response(self, result):
+        """
+        True when `flogo:list-flogo-versions --json` output is a real catalog answer.
+
+        Never substring-classify with is_cli_error(): it matches words like 'failed' /
+        'invalid', which may legitimately appear inside a healthy catalog, and it
+        passes empty output or a plain-text 503 page. Only these count as an answer,
+        all observed on a live DataPlane (tibcop 1.21, PCP-25525):
+          - stdout carries the `buildtypeCatalog` JSON key (versions provisioned);
+          - exit 0 with EMPTY stdout, and tibcop's own final status line
+            "✔ Fetching provisioned flogo versions from the dataplane..." on stderr -
+            what a serving provisioner returns before any Flogo version is
+            provisioned, i.e. on every cold start. run_command hands back stderr then;
+          - the CLI's empty-result warning.
+        While the provisioner is not serving, tibcop exits 1 with a 503 JSON error, so
+        run_command returns None. Debug lines before the JSON are tolerated, as in
+        list_versions.
+        """
+        if not result or not result.strip():
+            return False
+        if self.base.is_empty_warning(result):
+            return True
+        if self.VERSIONS_FETCHED_MARKER.search(result) and not self.base.is_cli_error(result):
+            return True
+
+        data = None
+        try:
+            data = json.loads(result)
+        except json.JSONDecodeError:
+            lines = result.split('\n')
+            for i in range(len(lines) - 1, -1, -1):
+                if lines[i].strip().startswith('{'):
+                    try:
+                        data = json.loads('\n'.join(lines[i:]))
+                    except json.JSONDecodeError:
+                        data = None
+                    break
+
+        return isinstance(data, dict) and 'buildtypeCatalog' in data
+
+    def wait_for_capability_ready(self, dp_name, timeout=CAPABILITY_READY_TIMEOUT,
+                                  interval=CAPABILITY_READY_INTERVAL):
+        """
+        Wait until the FLOGO capability on the DataPlane actually serves requests.
+
+        Probes with the read-only `flogo:list-flogo-versions`, which travels the same
+        route to the flogoprovisioner as `flogo:provision-connector`. While the
+        provisioner is not serving, the route answers 503 and tibcop exits non-zero (or
+        prints an error). Readiness is decided by is_catalog_response(), not by
+        is_cli_error(): only a real catalog answer counts, so empty output or an error
+        page that happens to exit 0 keeps waiting. An empty catalog is still a real
+        answer - nothing has been provisioned yet, but the server responded.
+
+        The caller's `other_args` is deliberately not forwarded, for the same reason as
+        get_build_status: a flag aimed at another subcommand would fail every probe.
+
+        Args:
+            dp_name: Name of the dataplane
+            timeout: Maximum wait time in seconds (default: CAPABILITY_READY_TIMEOUT)
+            interval: Polling interval in seconds (default: CAPABILITY_READY_INTERVAL)
+
+        Returns:
+            True once a probe succeeds; False if none did within the timeout.
+        """
+        interval = max(1, interval)
+        ColorLogger.info(f"Waiting for the FLOGO capability in '{dp_name}' to serve requests (timeout: {timeout}s)...")
+
+        command = (
+            f'{self.base.TIBCOP_CLI_PATH} flogo:list-flogo-versions '
+            f'--dataplane-name "{dp_name}" '
+            f'--json '
+        )
+
+        started = time.monotonic()
+        deadline = started + timeout
+        attempt = 0
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            attempt += 1
+            # Kill a hung probe (it returns None = "not serving yet") after at most
+            # CAPABILITY_PROBE_TIMEOUT so the loop retries, and never past the deadline.
+            # Without the cap, a connection hung against the restarting provisioner would
+            # use the whole window on one attempt and never see it come back.
+            result = self.base.run_command(command, verbose=False,
+                                           timeout=min(self.CAPABILITY_PROBE_TIMEOUT, remaining))
+            elapsed = int(time.monotonic() - started)
+
+            if self.is_catalog_response(result):
+                ColorLogger.success(f"FLOGO capability in '{dp_name}' is serving requests (after {elapsed}s)")
+                return True
+
+            detail = f": {result.strip()[:200]}" if result else ""
+            ColorLogger.info(
+                f"FLOGO capability in '{dp_name}' not serving yet "
+                f"(attempt {attempt}, {elapsed}s elapsed){detail}, waiting...")
+
+            # Never sleep past the deadline, so the reported timeout is the real one.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(interval, remaining))
+
+        ColorLogger.error(f"FLOGO capability in '{dp_name}' did not serve requests within {timeout}s")
+        return False
+
+    def provision_version(self, dp_name, flogo_version, other_args=None, wait_ready=True):
         """
         Provision Flogo version and connector versions.
+
+        Waits for the FLOGO capability to serve requests first, and stops if the
+        connector cannot be provisioned: a build without the connector catalog fails
+        later with a misleading "catalog.json: no such file or directory" (PCP-25525).
 
         Args:
             dp_name: Name of the dataplane
             flogo_version: Flogo version tag (buildtypeTag)
             other_args: Additional CLI arguments
+            wait_ready: Wait for the capability to serve first (default). Only
+                build_and_deploy_app passes False - it has just waited itself, before
+                its version lookup.
 
         Returns:
-            Command output
+            Command output, or None if the capability never became ready, or the
+            connector or Flogo version could not be provisioned
         """
         if not self.capability:
             ColorLogger.error("Capability instance not available")
+            return None
+
+        if wait_ready and not self.wait_for_capability_ready(dp_name):
+            ColorLogger.error("FLOGO capability is not serving requests, cannot provision the connector")
             return None
 
         # Provision connector: get version from CP API
@@ -187,10 +322,20 @@ class TibcopFlogo:
         if self.version_api:
             connector_version = self.version_api.get_connector_version(dp_name, 'General')
         if not connector_version:
-            ColorLogger.warning("Could not get connector version from CP API, skipping connector provisioning")
-        else:
-            self.capability.provision_version('CONNECTOR', dp_name, connector_version,
-                                             other_args='--connector-id "General"')
+            # Not a soft skip: without the connector the build fails later with the same
+            # misleading "catalog.json: no such file or directory" this guards against.
+            ColorLogger.error(
+                "Could not get the Flogo connector 'General' version from the CP API; "
+                "stopping before the build, which would fail without the connector catalog")
+            return None
+
+        connector_result = self.capability.provision_version('CONNECTOR', dp_name, connector_version,
+                                                             other_args='--connector-id "General"')
+        if self.base.is_cli_error(connector_result):
+            ColorLogger.error(
+                f"Failed to provision Flogo connector 'General' version '{connector_version}'; "
+                f"stopping before the build, which would fail without the connector catalog")
+            return None
 
         # Provision Flogo version
         return self.capability.provision_version('FLOGO', dp_name, flogo_version, other_args)
@@ -531,7 +676,15 @@ class TibcopFlogo:
             ColorLogger.warning("Please provision Flogo capability first and wait for it to be ready, then come back here to build and deploy.")
             ColorLogger.info("You can use 'provision_flogo' or 'provision-capability' with capability=FLOGO to provision.")
             return False
-        ColorLogger.success("Flogo capability is provisioned and ready")
+        ColorLogger.success("Flogo capability is provisioned")
+
+        # "Provisioned" is a CP record, not a serving flogoprovisioner. Wait here, before
+        # Step 1: the version lookup below is routed through the same provisioner, so a
+        # wait placed any later is never reached while the provisioner is down (PCP-25525,
+        # confirmed on a live DataPlane).
+        if not self.wait_for_capability_ready(dp_name):
+            ColorLogger.error("FLOGO capability is not serving requests, skipping build")
+            return False
 
         app_file_path = Util.convert_to_absolute_path(app_file_path)
         deploy_config_file = Util.convert_to_absolute_path(deploy_config_file)
@@ -551,9 +704,10 @@ class TibcopFlogo:
 
         # Step 2: Provision version
         ColorLogger.info(f"Step 2/5: Provisioning Flogo version '{flogo_version}'...")
-        result = self.provision_version(dp_name, flogo_version, other_args)
+        # Readiness was established above, before Step 1; do not probe and log it twice.
+        result = self.provision_version(dp_name, flogo_version, other_args, wait_ready=False)
         if self.base.is_cli_error(result):
-            ColorLogger.error("Failed to provision Flogo version")
+            ColorLogger.error("Failed to provision Flogo connector/version, skipping build")
             return False
 
         # Step 3: List versions (confirmation)

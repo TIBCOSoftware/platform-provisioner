@@ -60,6 +60,110 @@ tests:
           path: data["pp-deploy-tp-base-on-prem.yaml"]
           pattern: 'GUI_TP_INSTALL_ORACLE'
 
+  # The Oracle version selector is the ONE knob: the chart's preset turns it into the image
+  # registry/repository/tag/lineage and the sid and pdb the database boots with. The recipe
+  # must not restate the image -- a registry host sent from here is composed onto the
+  # preset's own registry and yields an unpullable reference that still renders.
+  - it: should expose the Oracle version selector on the on-prem base pipeline
+    asserts:
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'meta\.guiEnv\.GUI_TP_ORACLE_VERSION'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'GUI_TP_ORACLE_VERSION: 19c'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'TP_ORACLE_VERSION: \$\{GUI_TP_ORACLE_VERSION:-"19c"\}'
+      # The image literals are gone, and so is every recipe-side copy of the image.
+      - notMatchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'repository: gvenzl/oracle-free'
+      - notMatchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'TP_ORACLE_IMAGE_'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'version: \$\{TP_ORACLE_VERSION\}'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'sid: \$\{TP_ORACLE_SID\}'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'pdb: \$\{TP_ORACLE_PDB\}'
+
+  # A preset that leaves its registry empty is mirrored and follows the configured TIBCO
+  # registry. Pinning this release's registry to "" would strip the host off that image and
+  # send the pull to docker.io instead.
+  - it: should let the Oracle release follow the configured container registry
+    asserts:
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'url: "\$\{TP_CONTAINER_REGISTRY_URL\}"'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'url: "\$\{TP_CONTAINER_REGISTRY_URL\}"'
+
+  # Only database.version and the two name assertions can be sent from the recipe; the image,
+  # the health command, the first-boot budget and the memory/shm/disk sizes live in the chart,
+  # so the pin has to be a chart that carries the preset.
+  - it: should pin the Oracle chart to the version that carries the version presets
+    asserts:
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'GUI_TP_ORACLE_CHART_VERSION: "1\.21\.0-alpha\.004-PCP-25899"'
+      - notMatchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: '1\.21\.0-alpha\.001-PCP-22526'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'GUI_TP_ORACLE_CHART_VERSION: "1\.21\.0-alpha\.004-PCP-25899"'
+      - notMatchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: '1\.21\.0-alpha\.001-PCP-22526'
+
+  # The preset sizes the container memory limit and the database's own memory caps together.
+  # A resources or shm override anywhere in the oracledb block moves the limit without the caps.
+  # The recipe is embedded with indent 2, so oracledb sits at 8 spaces and its keys at 10. The
+  # block runs on through blank lines, comment lines at any indentation and anything nested
+  # deeper, and ends at the first real line that is not; RE2 has no backreferences, so the
+  # indentation is spelled out and the matchRegex pins it, keeping the notMatchRegex honest.
+  - it: should leave the Oracle memory and shm sizes to the chart preset
+    asserts:
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: '\n {8}oracledb:\r?\n {10}enabled: true'
+      - notMatchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: '\n {8}oracledb:\r?\n(?:[ \t]*(?:#[^\n]*)?\r?\n| {10}[^\n]*\n)* {10}(?:shm|resources):'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: '\n {8}oracledb:\r?\n {10}enabled: true'
+      - notMatchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: '\n {8}oracledb:\r?\n(?:[ \t]*(?:#[^\n]*)?\r?\n| {10}[^\n]*\n)* {10}(?:shm|resources):'
+
+  - it: should expose the Oracle version selector on the on-prem base cert pipeline
+    asserts:
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'meta\.guiEnv\.GUI_TP_ORACLE_VERSION'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'GUI_TP_ORACLE_VERSION: 19c'
+      - notMatchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'repository: gvenzl/oracle-free'
+      - notMatchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'TP_ORACLE_IMAGE_'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'version: \$\{TP_ORACLE_VERSION\}'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'pdb: \$\{TP_ORACLE_PDB\}'
+
   - it: should expose the DB engine selector on the on-prem base cert pipeline
     asserts:
       - matchRegex:
@@ -74,6 +178,128 @@ tests:
       - notMatchRegex:
           path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
           pattern: 'GUI_TP_INSTALL_ORACLE'
+
+  # PCP-25073: the MCP Hub test tooling must reach BOTH base pipelines through the rendered
+  # ConfigMap (the GCP deploy renders the released chart), with the install flag off by default.
+  - it: should expose the MCP Hub test tooling on the on-prem base pipeline
+    asserts:
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'meta\.guiEnv\.GUI_TP_MCP_TEST_TOOLS_INSTALL'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'meta\.guiEnv\.GUI_TP_MCP_TEST_AUTORUN'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'GUI_TP_MCP_TEST_TOOLS_INSTALL: false'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'GUI_TP_MCP_TEST_AUTORUN: "full"'
+      # PCP-28985: the installer's GitHub token reaches the console hook (the QA package's Secret).
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'TP_MCP_TEST_GITHUB_TOKEN: \$\{GUI_GITHUB_TOKEN:-""\}'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'kubectl create secret generic tp-cp-web-tests-credentials'
+      # PCP-26865: the GCP install sets this key, so it must reach the rendered pipeline.
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'meta\.guiEnv\.GUI_TP_MCP_TEST_OPENAI_API_KEY'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'TP_MCP_TEST_OPENAI_API_KEY: \$\{GUI_TP_MCP_TEST_OPENAI_API_KEY:-""\}'
+      # PCP-27086: the GCP install sets this key too (the o11y auto-run), so it must reach the pipeline.
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'TP_MCP_TEST_AUTORUN_PACKAGES: \$\{GUI_TP_MCP_TEST_AUTORUN_PACKAGES:-""\}'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'name: CONSOLE_AUTORUN_PACKAGES'
+      # The AO tag and the CP user are fixed in the recipe (the console tag and login are recipe-only).
+      - notMatchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'GUI_TP_AO_IMAGE_TAG|GUI_TP_MCP_TEST_CP_'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'releaseName: test-console'
+      # PCP-27245: the console is installed as test-console; none of its MCP Hub-flavoured names is left.
+      - notMatchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'mcphub-console|mcphub-automation|automation-mcp-hub|tp-mcp-hub-automation|MCPHUB_RUN_DIR|MCPHUB_CONSOLE_RUN'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'releaseName: agent-orchestrator'
+      # PCP-28389: the AO has its own flag (the GCP install sets it), falling back to the tools flag.
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'TP_AGENT_ORCHESTRATOR_INSTALL: \$\{GUI_TP_AGENT_ORCHESTRATOR_INSTALL:-\$\{GUI_TP_MCP_TEST_TOOLS_INSTALL:-false\}\}'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: 'condition: \$\{TP_AGENT_ORCHESTRATOR_INSTALL\}'
+      - notMatchRegex:
+          path: data["pp-deploy-tp-base-on-prem.yaml"]
+          pattern: '(?m)^\s*GUI_TP_AGENT_ORCHESTRATOR_INSTALL:'
+
+  - it: should expose the MCP Hub test tooling on the on-prem base cert pipeline
+    asserts:
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'meta\.guiEnv\.GUI_TP_MCP_TEST_TOOLS_INSTALL'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'meta\.guiEnv\.GUI_TP_MCP_TEST_AUTORUN'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'GUI_TP_MCP_TEST_TOOLS_INSTALL: false'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'GUI_TP_MCP_TEST_AUTORUN: "full"'
+      # PCP-28985: the installer's GitHub token reaches the console hook (the QA package's Secret).
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'TP_MCP_TEST_GITHUB_TOKEN: \$\{GUI_GITHUB_TOKEN:-""\}'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'kubectl create secret generic tp-cp-web-tests-credentials'
+      # PCP-26865: the GCP install sets this key, so it must reach the rendered pipeline.
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'meta\.guiEnv\.GUI_TP_MCP_TEST_OPENAI_API_KEY'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'TP_MCP_TEST_OPENAI_API_KEY: \$\{GUI_TP_MCP_TEST_OPENAI_API_KEY:-""\}'
+      # PCP-27086: the GCP install sets this key too (the o11y auto-run), so it must reach the pipeline.
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'TP_MCP_TEST_AUTORUN_PACKAGES: \$\{GUI_TP_MCP_TEST_AUTORUN_PACKAGES:-""\}'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'name: CONSOLE_AUTORUN_PACKAGES'
+      # The AO tag and the CP user are fixed in the recipe (the console tag and login are recipe-only).
+      - notMatchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'GUI_TP_AO_IMAGE_TAG|GUI_TP_MCP_TEST_CP_'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'releaseName: test-console'
+      # PCP-27245: the console is installed as test-console; none of its MCP Hub-flavoured names is left.
+      - notMatchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'mcphub-console|mcphub-automation|automation-mcp-hub|tp-mcp-hub-automation|MCPHUB_RUN_DIR|MCPHUB_CONSOLE_RUN'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'releaseName: agent-orchestrator'
+      # PCP-28389: the AO has its own flag (the GCP install sets it), falling back to the tools flag.
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'TP_AGENT_ORCHESTRATOR_INSTALL: \$\{GUI_TP_AGENT_ORCHESTRATOR_INSTALL:-\$\{GUI_TP_MCP_TEST_TOOLS_INSTALL:-false\}\}'
+      - matchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: 'condition: \$\{TP_AGENT_ORCHESTRATOR_INSTALL\}'
+      - notMatchRegex:
+          path: data["pp-deploy-tp-base-on-prem-cert.yaml"]
+          pattern: '(?m)^\s*GUI_TP_AGENT_ORCHESTRATOR_INSTALL:'
 
   - it: should expose the DB engine selector on the CP core pipeline
     asserts:
@@ -107,3 +333,287 @@ tests:
       - matchRegex:
           path: data["pp-deploy-cp-core-on-prem.yaml"]
           pattern: 'name: validate-db-engine'
+
+  # The CP pipeline shares no state with the base one, so it gets its own version selector
+  # and derives the PDB from it. The GUI default must stay EMPTY: a non-empty one would win
+  # over the derivation and pin every version to the same PDB.
+  - it: should derive the Oracle PDB from the version on the CP core pipeline
+    asserts:
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'meta\.guiEnv\.GUI_CP_ORACLE_VERSION'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'GUI_CP_ORACLE_VERSION: "19c"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'GUI_CP_ORACLE_DB_NAME: ""'
+      - notMatchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'GUI_CP_ORACLE_DB_NAME: "FREEPDB1"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'CP_ORACLE_VERSION: \$\{GUI_CP_ORACLE_VERSION:-"19c"\}'
+      # Explicit-wins: the GUI value is the :- default target, the derivation is the fallback.
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'CP_ORACLE_DB_NAME: \$\{GUI_CP_ORACLE_DB_NAME:-\$\(if .*ORCLPDB1.*FREEPDB1'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'CP_DB_NAME: \$\(if .*\$\{CP_ORACLE_DB_NAME\}'
+
+  # PCP-24947 - the MCP Hub UI feature gates must be settable FROM THE RECIPE.
+  #
+  # Each assertion names BOTH ENDS OF ONE LINK in the chain
+  # guiEnv -> globalEnvVariable -> helm values -> chart key, so a chain broken at any single
+  # point turns one of them red. Asserting only that a GUI_ key exists would pass on a recipe
+  # that declares the keys and wires none of them.
+  #
+  # WHAT THIS DELIBERATELY DOES NOT DO: assert the flag VALUES on a rendered deploy. The chart
+  # emits each env var only when the value is truthy, so off renders nothing at all - such an
+  # assertion would be asserting `absent == correct` and would pass on a stock deploy that set
+  # none of them. That half is verified at runtime against the pod env and the Hub's own
+  # /config; see dev/verify-mcp-hub-ui-flags.sh.
+  - it: should let the recipe set the MCP Hub UI feature flags
+    asserts:
+      # Link 1: the GUI keys exist and default to the CHART's defaults (all off), so an
+      # untouched recipe renders the Hub exactly as it did before this block existed.
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'GUI_CP_MCP_HUB_ENABLE_STANDALONE_GATEWAY: false'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'GUI_CP_MCP_HUB_ENABLE_ENGINE_DRIVER_DISPATCH: false'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'GUI_CP_MCP_HUB_ENABLE_VS_GATEWAY_TOKENS: false'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'GUI_CP_MCP_HUB_ENABLE_CONNECT_GATEWAY: false'
+      # Link 2: GUI key -> pipeline env var, chart default repeated as the fallback.
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'CP_MCP_HUB_ENABLE_STANDALONE_GATEWAY: \$\{GUI_CP_MCP_HUB_ENABLE_STANDALONE_GATEWAY:-false\}'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'CP_MCP_HUB_ENABLE_ENGINE_DRIVER_DISPATCH: \$\{GUI_CP_MCP_HUB_ENABLE_ENGINE_DRIVER_DISPATCH:-false\}'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'CP_MCP_HUB_ENABLE_VS_GATEWAY_TOKENS: \$\{GUI_CP_MCP_HUB_ENABLE_VS_GATEWAY_TOKENS:-false\}'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'CP_MCP_HUB_ENABLE_CONNECT_GATEWAY: \$\{GUI_CP_MCP_HUB_ENABLE_CONNECT_GATEWAY:-false\}'
+      # Link 3: pipeline env var -> chart key, INSIDE the mcp-hub-webserver values block.
+      # Chained non-greedy, so the keys are asserted in their structural position rather than
+      # merely somewhere in the file.
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: '(?s)mcp-hub-webserver:.*?backend:.*?enableStandaloneGateway: \$\{CP_MCP_HUB_ENABLE_STANDALONE_GATEWAY\}.*?enableEngineDriverDispatch: \$\{CP_MCP_HUB_ENABLE_ENGINE_DRIVER_DISPATCH\}.*?enableVsGatewayTokens: \$\{CP_MCP_HUB_ENABLE_VS_GATEWAY_TOKENS\}.*?enableConnectGateway: \$\{CP_MCP_HUB_ENABLE_CONNECT_GATEWAY\}'
+      # The UI form must offer them, or they are settable only by hand-editing YAML.
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_MCP_HUB_ENABLE_CONNECT_GATEWAY"'
+
+  # The "Manual Helm install" card needs dialHome.enabled AND a non-empty hubUrl (tp-mcp-hub
+  # useDialhomeConfig.ts: `dialHome.enabled && !!hubUrl`). A recipe that could set only
+  # ENABLED would still render ONE deployment card - precisely the gap this ticket closes -
+  # so hubUrl is asserted as its own link, not as decoration.
+  - it: should let the recipe set the MCP Hub dial-home card, hub URL included
+    asserts:
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'GUI_CP_MCP_HUB_DIALHOME_ENABLED: false'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'GUI_CP_MCP_HUB_DIALHOME_HUB_URL: ""'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'CP_MCP_HUB_DIALHOME_ENABLED: \$\{GUI_CP_MCP_HUB_DIALHOME_ENABLED:-false\}'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'CP_MCP_HUB_DIALHOME_HUB_URL: \$\{GUI_CP_MCP_HUB_DIALHOME_HUB_URL:-""\}'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: '(?s)mcp-hub-webserver:.*?dialHome:.*?enabled: \$\{CP_MCP_HUB_DIALHOME_ENABLED\}.*?hubUrl: "\$\{CP_MCP_HUB_DIALHOME_HUB_URL\}"'
+      # The rendered helm command additionally needs these three, or the card shows an
+      # operator note instead of something copy-pasteable.
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'gatewayChartRepo: "\$\{CP_MCP_HUB_DIALHOME_GATEWAY_CHART_REPO\}"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'gatewayChartVersion: "\$\{CP_MCP_HUB_DIALHOME_GATEWAY_CHART_VERSION\}"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'agentImageTag: "\$\{CP_MCP_HUB_DIALHOME_AGENT_IMAGE_TAG\}"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_MCP_HUB_DIALHOME_HUB_URL"'
+
+  # The UI form must offer every gate, or the ones it misses are settable only by hand-editing
+  # the recipe YAML - the gap this ticket closes.
+  - it: should offer every MCP Hub feature gate in the UI form
+    asserts:
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_MCP_HUB_ENABLE_STANDALONE_GATEWAY"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_MCP_HUB_ENABLE_ENGINE_DRIVER_DISPATCH"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_MCP_HUB_ENABLE_VS_GATEWAY_TOKENS"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_MCP_HUB_ENABLE_CONNECT_GATEWAY"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_MCP_HUB_DIALHOME_ENABLED"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_MCP_HUB_DIALHOME_HUB_URL"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_MCP_HUB_DIALHOME_GATEWAY_CHART_REPO"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_MCP_HUB_DIALHOME_GATEWAY_CHART_VERSION"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_MCP_HUB_DIALHOME_AGENT_IMAGE_TAG"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_MCP_HUB_DIALHOME_AGENT_IMAGE_PULL_SECRET"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_MCP_HUB_DIALHOME_CONTAINER_REGISTRY_URL"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_MCP_HUB_DIALHOME_CONTAINER_REGISTRY_REPOSITORY"'
+
+  # Every gate added by PCP-24947 stays OFF by default. This is the regression guard behind the
+  # "an existing recipe renders byte-identically" claim: flipping any default on turns this red,
+  # which is the point at which someone has to argue for it.
+  - it: should keep every MCP Hub UI feature gate off by default
+    asserts:
+      - notMatchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'GUI_CP_MCP_HUB_ENABLE_[A-Z_]+: true'
+      - notMatchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'GUI_CP_MCP_HUB_DIALHOME_ENABLED: true'
+      # A non-empty dial-home URL default would show the card on every stock deploy, because
+      # the UI gate is a non-empty check - any non-empty default, including the word "false",
+      # reads as on.
+      - notMatchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'GUI_CP_MCP_HUB_DIALHOME_HUB_URL: "..*"'
+
+  # The Hub is the only non-base CP chart with its own database, and Helm shares no `global`
+  # between releases. Assert the keys reach the RENDERED ConfigMap -- the artifact that
+  # actually ships -- as the VARIABLE, never a literal. The db/type nesting is required in
+  # the pattern: a bare `mcpHub:` also matches global.tibco.mcpHub.enabled in the
+  # tibco-cp-base block.
+  - it: should pass the DB engine to the MCP Hub release on the CP core pipeline
+    asserts:
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'mcpHub:\s*\n\s+db:\s*\n\s+type: \$\{CP_DB_ENGINE\}'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'db_type: \$\{CP_DB_ENGINE\}\s+dnsDomain: \$\{CP_SERVICE_DNS_DOMAIN\}'
+      - notMatchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'type: (postgres|oracle)\n'
+
+  # The JDBC driver is supplied either from a PVC or from a driver image, never both: the
+  # source is derived from which GUI field is set, PVC first. All three GUI defaults stay
+  # EMPTY so an untouched recipe ships no driver at all. The tag is quoted so a numeric tag
+  # is not re-typed by YAML. It is a tibco-cp-base concern only -- the (?s) pattern spans the
+  # Hub release from its name to its releaseName, so a jdbcDriver block anywhere inside it
+  # (e.g. next to mcpHub.db.type) fails the test.
+  - it: should pass the JDBC driver source to tibco-cp-base on the CP core pipeline
+    asserts:
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'GUI_CP_JDBC_DRIVER_IMAGE_NAME: ""'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'GUI_CP_JDBC_DRIVER_IMAGE_TAG: ""'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'GUI_CP_JDBC_DRIVER_PVC_CLAIM: ""'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'CP_JDBC_DRIVER_PVC_CLAIM: \$\{GUI_CP_JDBC_DRIVER_PVC_CLAIM'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'CP_JDBC_DRIVER_IMAGE_NAME: \$\{GUI_CP_JDBC_DRIVER_IMAGE_NAME'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'CP_JDBC_DRIVER_IMAGE_TAG: \$\{GUI_CP_JDBC_DRIVER_IMAGE_TAG'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'CP_JDBC_DRIVER_SOURCE: \$\(if \[\[ -n .*CP_JDBC_DRIVER_PVC_CLAIM.*pvc.*image'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'tag: "\$\{CP_JDBC_DRIVER_IMAGE_TAG\}"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'jdbcDriver:'
+      - notMatchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: '(?s)- name: tibco-cp-mcp-hub\s*\n.*?jdbcDriver.*?releaseName: tibco-cp-mcp-hub'
+      - notMatchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: '(?s)mcpHub:\s*\n\s+db:\s*\n\s+type: \$\{CP_DB_ENGINE\}.*?jdbcDriver.*?releaseName: tibco-cp-mcp-hub'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_JDBC_DRIVER_IMAGE_NAME"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_JDBC_DRIVER_IMAGE_TAG"'
+      - matchRegex:
+          path: data["pp-deploy-cp-core-on-prem.yaml"]
+          pattern: 'reference: "meta\.guiEnv\.GUI_CP_JDBC_DRIVER_PVC_CLAIM"'
+
+  # PCP-27623: the production register recipe is a form (URL, token, name, ...) run by tibcop, not three pasted scripts.
+  - it: should register a Data Plane with tibcop from a form, with no pasted scripts
+    asserts:
+      - matchRegex:
+          path: data["pp-register-dp-prod.yaml"]
+          pattern: 'meta\.guiEnv\.GUI_DP_CLI_TOKEN'
+      - matchRegex:
+          path: data["pp-register-dp-prod.yaml"]
+          pattern: 'tplatform:register-k8s-dataplane --onlyPrintScripts|tplatform:register-k8s-dataplane'
+      - matchRegex:
+          path: data["pp-register-dp-prod.yaml"]
+          pattern: 'tplatform:register-control-tower-dataplane'
+      - notMatchRegex:
+          path: data["pp-register-dp-prod.yaml"]
+          pattern: 'tasks\[[0-2]\]\.script\.content'
+      - matchRegex:
+          path: data["menuContent.yaml"]
+          pattern: 'generic-runner-tester\?title=dp-register-production-dp'
+      # the Control Plane's scripts are parsed and run from argv, never handed to a shell
+      - matchRegex:
+          path: data["pp-register-dp-prod.yaml"]
+          pattern: 'parse_script "\$reg_script"'
+      - notMatchRegex:
+          path: data["pp-register-dp-prod.yaml"]
+          pattern: 'bash "\$reg_script"'
+      - matchRegex:
+          path: data["pp-register-dp-prod.yaml"]
+          pattern: 'allowed_repo_urls=\("https://tibcosoftware\.github\.io/tp-helm-charts"\)'
+      - matchRegex:
+          path: data["pp-register-dp-prod.yaml"]
+          pattern: 'dp-configure-namespace\|dp-core-infrastructure'
+      - notMatchRegex:
+          path: data["pp-register-dp-prod.yaml"]
+          pattern: 'kubectl apply -f "\$f"'
+      - notMatchRegex:
+          path: data["pp-register-dp-prod.yaml"]
+          pattern: 'GUI_DP_INGRESS|GUI_DP_CP_CA_CERT_BASE64|NODE_EXTRA_CA_CERTS|self-signed-cert|nginx'
+      - matchRegex:
+          path: data["pp-register-dp-prod.yaml"]
+          pattern: '--set service\.spec\.type=NodePort'

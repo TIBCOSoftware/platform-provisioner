@@ -17,13 +17,15 @@
 let ENV;
 window.onload = function () {
   $(".is_loading").show();
-  loadData().then(res => {
+  const envLoaded = loadData().then(res => {
     ENV = res;
     $(".is_loading").hide();
     hideFields();
     // Load deploy config after ENV is loaded
     loadDefaultDeployConfig();
   });
+  // Runs helm server-side, so it is fetched in parallel and never delays the form pre-fill.
+  Promise.all([loadTestTools(), envLoaded.catch(() => {})]).then(([installed]) => renderTestTools(installed));
   handleFieldsAction();
 
   initTab();
@@ -219,8 +221,9 @@ async function runCliScript(currentElement) {
     }
   }
 
-  // If no file uploaded and path is empty, use default from ENV
-  if (!earFilePath) {
+  // If no file uploaded and path is empty, use default from ENV. Spring Boot takes no file:
+  // the server resolves the pipeline's sample jar (upload/ copy or release asset).
+  if (!earFilePath && document.getElementById("cliAutoCase").value !== "springboot-build-and-deploy") {
     // Determine which default file to use based on selected case
     const selectedCase = document.getElementById("cliAutoCase").value;
     const isFlogoCase = selectedCase.includes('flogo');
@@ -285,6 +288,7 @@ async function runCliScript(currentElement) {
     TIBCOP_CLI_DP_NAME: document.getElementById("TIBCOP_CLI_DP_NAME").value,
     TIBCOP_CLI_CAPABILITY_ID: document.getElementById("TIBCOP_CLI_CAPABILITY_ID").value,
     TIBCOP_CLI_APP_ID: document.getElementById("TIBCOP_CLI_APP_ID").value,
+    TIBCOP_CLI_APP_NAME: document.getElementById("TIBCOP_CLI_APP_NAME").value,
     TIBCOP_CLI_STORAGE_RESOURCE_ID: document.getElementById("TIBCOP_CLI_STORAGE_RESOURCE_ID").value,
     TIBCOP_CLI_INGRESS_RESOURCE_ID: document.getElementById("TIBCOP_CLI_INGRESS_RESOURCE_ID").value,
     TIBCOP_CLI_MSG_DATA_RESOURCE_ID: document.getElementById("TIBCOP_CLI_MSG_DATA_RESOURCE_ID").value,
@@ -442,7 +446,195 @@ function handleCliSpecialCase(params) {
   return params;
 }
 
+// PCP-28817: GUI Automation cases ("· CLI ✓" in the dropdown) that a CLI Commands case does
+// 100% the same. dpField is the GUI input whose Data Plane name the CLI case needs; appNameField
+// (delete cases) the GUI input whose app name goes into the CLI App Name field.
+// Delete BW6 / BW5 / Flogo App are not here: tibcop deletes by app id, so they cannot run in
+// one click. Spring Boot deletes by name through the SB public API.
+const GUI_TO_CLI = {
+  "case.k8s_create_dp": {cliCase: "tplatform:register-k8s-dataplane", dpField: "TP_AUTO_K8S_DP_NAME"},
+  "provision_bwce": {cliCase: "provision-capability", capability: "BWCE", dpField: "TP_AUTO_K8S_DP_NAME"},
+  "provision_bw5ce": {cliCase: "provision-capability", capability: "BW5CE", dpField: "TP_AUTO_K8S_DP_NAME"},
+  "provision_flogo": {cliCase: "provision-capability", capability: "FLOGO", dpField: "TP_AUTO_K8S_DP_NAME"},
+  "provision_as": {cliCase: "provision-capability", capability: "ACTIVESPACES", dpField: "TP_AUTO_K8S_DP_NAME"},
+  "provision_ems": {cliCase: "provision-capability", capability: "EMS", dpField: "TP_AUTO_K8S_DP_NAME"},
+  "provision_tibcohub": {cliCase: "provision-capability", capability: "TIBCOHUB", dpField: "TP_AUTO_K8S_DP_NAME"},
+  "provision_springboot": {cliCase: "provision-capability", capability: "SPRINGBOOT", dpField: "TP_AUTO_K8S_DP_NAME"},
+  "case.k8s_create_and_start_bwce_app": {cliCase: "bwce-build-and-deploy", dpField: "TP_AUTO_K8S_DP_NAME"},
+  "case.k8s_create_and_start_bw5ce_app": {cliCase: "bw5ce-build-and-deploy", dpField: "TP_AUTO_K8S_DP_NAME"},
+  "case.k8s_create_and_start_flogo_app": {cliCase: "flogo-build-and-deploy", dpField: "TP_AUTO_K8S_DP_NAME"},
+  "case.k8s_create_and_start_springboot_app": {cliCase: "springboot-build-and-deploy", dpField: "TP_AUTO_K8S_DP_NAME"},
+  "delete_springboot_app": {cliCase: "springboot-delete-app", dpField: "TP_AUTO_K8S_DP_NAME", appNameField: "SPRINGBOOT_APP_NAME"},
+  "case.k8s_delete_dp": {cliCase: "tplatform:unregister-dataplane", dpField: "TP_AUTO_K8S_DP_NAME"},
+  "case.bmdp_delete_dp": {cliCase: "tplatform:unregister-dataplane", dpField: "TP_AUTO_K8S_BMDP_NAME"},
+  "case.bmdp_config_dp_o11y": {cliCase: "create-o11y-resources", dpField: "TP_AUTO_K8S_BMDP_NAME"},
+};
+
+function cliCommandText(mapping) {
+  const cliOption = document.querySelector(`#cliAutoCase option[value="${mapping.cliCase}"]`);
+  let text = cliOption ? cliOption.textContent.trim() : mapping.cliCase;
+  if (mapping.capability) {
+    const capOption = document.querySelector(`#TIBCOP_CLI_CAPABILITY_ID option[value="${mapping.capability}"]`);
+    text += ` → ${capOption ? capOption.textContent.trim() : mapping.capability}`;
+  }
+  return text;
+}
+
+function updateCliRecommendHint(guiCase) {
+  const mapping = GUI_TO_CLI[guiCase];
+  const hint = document.getElementById("cli-recommend-hint");
+  if (!hint) {
+    return;
+  }
+  hint.hidden = !mapping;
+  if (mapping) {
+    document.getElementById("cli-recommend-command").textContent = cliCommandText(mapping);
+  }
+}
+
+// Switch to CLI Commands, select the matching case (and capability), carry the Data Plane name
+// over, and run it. Without a CP URL / OAuth token the CLI run cannot work, so stop on the
+// prefilled form and say what is missing instead of running.
+// The deploy payload each build-and-deploy case saves, and the GUI field holding its app name.
+const RECOMMEND_PAYLOAD_KIND = {
+  "bwce-build-and-deploy": "bwce", "bw5ce-build-and-deploy": "bw5ce", "flogo-build-and-deploy": "flogo",
+};
+const RECOMMEND_APP_NAME_FIELD = {
+  "bwce-build-and-deploy": "BWCE_APP_NAME", "bw5ce-build-and-deploy": "BW5CE_APP_NAME",
+  "flogo-build-and-deploy": "FLOGO_APP_NAME", "springboot-build-and-deploy": "SPRINGBOOT_APP_NAME",
+};
+let recommendedCliRunning = false;
+
+async function runRecommendedCli(guiCase) {
+  const mapping = GUI_TO_CLI[guiCase];
+  if (!mapping) {
+    return false;
+  }
+  const runBtn = document.querySelector("#tab2 .runBtn");
+  // One run at a time: a second click (or a click while a CLI run streams) would start a
+  // second provision / unregister and take over the Stop button.
+  if (recommendedCliRunning || runBtn.disabled) {
+    alert("A CLI command is already running. Wait for it to finish.");
+    return false;
+  }
+  recommendedCliRunning = true;
+  const hintButton = document.getElementById("cli-recommend-run");
+  hintButton.disabled = true;
+  // Freeze the CLI controls while the hand-off prepares (payload load, field copy): a manual
+  // Run Command or a case change in that window would start a second run or run another
+  // command (e.g. unregister) with this hand-off's inputs.
+  const cliCase = document.getElementById("cliAutoCase");
+  const frozen = [runBtn, cliCase, document.getElementById("TIBCOP_CLI_CAPABILITY_ID")];
+  frozen.forEach((el) => { el.disabled = true; });
+  const unfreeze = () => frozen.forEach((el) => { el.disabled = false; });
+  let handedOver = false;
+  try {
+    window.location.hash = "tab2";
+    activateTab("tab2");
+    cliCase.value = mapping.cliCase;
+    cliCase.dispatchEvent(new Event("change", {bubbles: true}));
+    if (mapping.capability) {
+      const capability = document.getElementById("TIBCOP_CLI_CAPABILITY_ID");
+      capability.value = mapping.capability;
+      capability.dispatchEvent(new Event("change", {bubbles: true}));
+    }
+    // Carry the GUI inputs over and leave nothing from an earlier CLI run behind: the Data
+    // Plane name is always overwritten (empty stops below instead of reusing a stale one),
+    // resource-id overrides and Other Args are cleared (the CLI then resolves this Data
+    // Plane's own resources), and the app file is the GUI's upload or the default. The CP URL
+    // and token stay.
+    document.getElementById("TIBCOP_CLI_DP_NAME").value = (document.getElementById(mapping.dpField)?.value || "").trim();
+    ["TIBCOP_CLI_STORAGE_RESOURCE_ID", "TIBCOP_CLI_INGRESS_RESOURCE_ID", "TIBCOP_CLI_MSG_DATA_RESOURCE_ID",
+     "TIBCOP_CLI_LOG_DATA_RESOURCE_ID", "TIBCOP_CLI_DEVHUB_NAME", "TIBCOP_CLI_K8S_SECRET", "TIBCOP_CLI_OTHER_ARGS",
+     "TIBCOP_CLI_EAR_FILE_PATH",
+     // EMS server name / sizing / use take precedence over the defaults GUI Automation uses
+     // (TP_AUTO_EMS_CAPABILITY_*); empty lets the server apply those same defaults.
+     "TIBCOP_CLI_EMS_NAME", "TIBCOP_CLI_EMS_SIZING", "TIBCOP_CLI_EMS_USE"].forEach((id) => {
+      const field = document.getElementById(id);
+      if (field) {
+        field.value = "";
+      }
+    });
+    const cliFile = document.getElementById("TIBCOP_CLI_EAR_FILE_UPLOAD");
+    cliFile.value = "";
+    if (mapping.appNameField) {
+      document.getElementById("TIBCOP_CLI_APP_NAME").value = (document.getElementById(mapping.appNameField)?.value || "").trim();
+    }
+    const guiFile = document.getElementById("app_file");
+    const guiHasFile = Boolean(RECOMMEND_APP_NAME_FIELD[mapping.cliCase] && guiFile?.files?.length);
+    const appName = (document.getElementById(RECOMMEND_APP_NAME_FIELD[mapping.cliCase])?.value || "").trim();
+    if (mapping.cliCase === "springboot-build-and-deploy"
+        && (guiHasFile || (appName && ENV?.SPRINGBOOT_APP_NAME && appName !== ENV.SPRINGBOOT_APP_NAME))) {
+      alert(`The CLI deploys the bundled Spring Boot sample app ('${ENV?.SPRINGBOOT_APP_NAME}') only. `
+            + "Use GUI Automation for your own jar or app name.");
+      return false;
+    }
+    if (guiHasFile) {
+      cliFile.files = guiFile.files;
+    }
+    const payloadKind = RECOMMEND_PAYLOAD_KIND[mapping.cliCase];
+    if (payloadKind) {
+      // The case change starts this load without waiting; runCliScript saves the textarea, so
+      // it must hold this case's payload (not the previous one) before running.
+      if (!await loadPayloadConfig(payloadKind)) {
+        alert(`Could not load the ${payloadKind} deploy payload; nothing was run.`);
+        return false;
+      }
+      const textarea = document.getElementById("TIBCOP_CLI_DEPLOY_CONFIG_FILE");
+      try {
+        const payload = JSON.parse(textarea.value);
+        if (appName) {
+          payload.appName = appName;
+        }
+        // "Create And Start" starts the app: a saved payload may still say replicas 0.
+        if (!(Number(payload.replicas) > 0)) {
+          payload.replicas = 1;
+        }
+        textarea.value = JSON.stringify(payload, null, 2);
+      } catch (e) {
+        alert(`The ${payloadKind} deploy payload is not valid JSON: ${e.message}`);
+        return false;
+      }
+    }
+    const required = [["TIBCOP_CLI_CPURL", "CP URL"], ["TIBCOP_CLI_OAUTH_TOKEN", "OAuth Token"], ["TIBCOP_CLI_DP_NAME", "Data Plane Name"]];
+    if (mapping.appNameField) {
+      required.push(["TIBCOP_CLI_APP_NAME", "App Name"]);
+    }
+    const missing = required
+      .filter(([id]) => !(document.getElementById(id)?.value || "").trim())
+      .map(([, label]) => label);
+    if (missing.length) {
+      alert(`Fill in ${missing.join(", ")} on the CLI Commands tab, then click Run Command.`);
+      return false;
+    }
+    if (cliCase.value !== mapping.cliCase
+        || (mapping.capability && document.getElementById("TIBCOP_CLI_CAPABILITY_ID").value !== mapping.capability)) {
+      alert("The CLI case changed while preparing; nothing was run.");
+      return false;
+    }
+    // runCliScript takes the controls over from here (it disables Run while streaming), so
+    // the finally below must not touch them again.
+    unfreeze();
+    handedOver = true;
+    await runCliScript(runBtn);
+    return true;
+  } finally {
+    if (!handedOver) {
+      unfreeze();
+    }
+    recommendedCliRunning = false;
+    hintButton.disabled = false;
+  }
+}
+
 function handleFieldsAction() {
+  $("#guiAutoCase").on("change", function (e) {
+    updateCliRecommendHint(e.target.value);
+  });
+  $("#cli-recommend-run").on("click", function () {
+    runRecommendedCli(document.getElementById("guiAutoCase").value);
+  });
+
   $("#guiAutoCase").on("change", function (e) {
     const selectedValue = e.target.value;
     let fieldsSelector = [];
@@ -565,10 +757,22 @@ function handleFieldsAction() {
   // Handle CLI automation case selection
   $("#cliAutoCase").on("change", function (e) {
     const selectedValue = e.target.value;
+    // ActiveSpaces / Spring Boot are provision-only (REST, PCP-28817): the delete cases go
+    // through tibcop, which does not know them, so they are not offered there.
+    const provisionOnly = selectedValue !== "provision-capability";
+    const capabilitySelect = document.getElementById("TIBCOP_CLI_CAPABILITY_ID");
+    capabilitySelect.querySelectorAll("option.provision-only-capability").forEach((opt) => {
+      opt.disabled = provisionOnly;
+      opt.hidden = provisionOnly;
+    });
+    if (capabilitySelect.selectedOptions[0]?.disabled) {
+      capabilitySelect.value = "";
+    }
     // Hide all optional fields by default
     toggleField([
       '.TIBCOP_CLI_CAPABILITY_ID',
       '.TIBCOP_CLI_APP_ID',
+      '.TIBCOP_CLI_APP_NAME',
       '.TIBCOP_CLI_STORAGE_RESOURCE_ID',
       '.TIBCOP_CLI_INGRESS_RESOURCE_ID',
       '.TIBCOP_CLI_MSG_DATA_RESOURCE_ID',
@@ -607,6 +811,15 @@ function handleFieldsAction() {
     // Show CAPABILITY_ID and APP_ID fields for delete operation
     if (selectedValue === "delete-app") {
       toggleField(['.TIBCOP_CLI_CAPABILITY_ID', '.TIBCOP_CLI_APP_ID'], true);
+    }
+
+    // Spring Boot delete goes by app name (SB public API, PCP-28817); default the sample app.
+    if (selectedValue === "springboot-delete-app") {
+      toggleField(['.TIBCOP_CLI_APP_NAME'], true);
+      const appNameInput = document.getElementById("TIBCOP_CLI_APP_NAME");
+      if (!appNameInput.value.trim()) {
+        appNameInput.value = ENV?.SPRINGBOOT_APP_NAME || "";
+      }
     }
 
     // Show fields for tplatform:list-capabilities operation
@@ -758,6 +971,9 @@ function handleFieldsAction() {
       updateFileUploadLabel('Flogo App File (.json, .flogo)');
     }
 
+    // Spring Boot (REST, PCP-28817) deploys the bundled sample app only, so it shows no file
+    // field: a custom jar stays on GUI Automation.
+
     // ========== BW5CE Operations ==========
     // Show fields for bw5ce:list-versions operation
     if (selectedValue === "bw5ce:list-versions") {
@@ -840,7 +1056,10 @@ function handleFieldsAction() {
         '.TIBCOP_CLI_EMS_SIZING',
         '.TIBCOP_CLI_EMS_USE'
       ], true);
-    } else if (capability === "BWCE" || capability === "BW5CE" || capability === "FLOGO") {
+    } else if (capability === "ACTIVESPACES") {
+      // AS binds the Data Plane storage resource only (resolved or created when empty).
+      toggleField(['.TIBCOP_CLI_STORAGE_RESOURCE_ID'], true);
+    } else if (capability === "BWCE" || capability === "BW5CE" || capability === "FLOGO" || capability === "SPRINGBOOT") {
       // Show BWCE/BW5CE/FLOGO-specific fields
       // Note: Path prefix is now auto-calculated as /tibco/{capability}/{dataplane_id}
       toggleField([
@@ -1010,6 +1229,10 @@ function initTab() {
   $(window).on('hashchange', function () {
     const newHash = window.location.hash;
     const tabId = newHash.substring(1);
+    // The Test Tools panel is only reachable while its tab button is shown.
+    if (tabId === 'tab-tools' && $('#tab-tools-button').is(':hidden')) {
+      return;
+    }
     if ($('#' + tabId).length) {
       activateTab(tabId);
     }
@@ -1022,6 +1245,91 @@ function activateTab(tabId) {
 
   $('.tab-content').removeClass('active');
   $('#' + tabId).addClass('active');
+}
+
+// Test Tools tab (PCP-25543). `subdomain` is a sibling of the Automation Hub's own
+// `automation.` host under the same TP_DNS_DOMAIN (tp-base-on-prem recipe), so the URL is
+// derived, never hardcoded. `key` matches the server's /get_test_tools response.
+const TEST_TOOLS = [
+  {
+    key: 'mcp_hub_console', subdomain: 'test-console',
+    name: 'Test Console', icon: 'fas fa-plug', iconClass: '',
+    desc: 'Run and inspect the installed test packages (MCP Hub, tp-o11y-service) against this cluster.',
+    release: 'helm release test-console · ns test-console',
+  },
+  {
+    key: 'agent_orchestrator', subdomain: 'agent-orchestrator',
+    name: 'Agent Orchestrator', icon: 'fas fa-diagram-project', iconClass: 'ao',
+    desc: 'Drive agent workflows that call the MCP tools exposed by the gateway.',
+    release: 'helm release agent-orchestrator · ns agent-orchestrator',
+  },
+];
+
+async function loadTestTools() {
+  try {
+    const response = await fetch('/get_test_tools');
+    if (!response.ok) {
+      throw new Error(`/get_test_tools returned HTTP ${response.status}`);
+    }
+    return await response.json();
+  } catch (error) {
+    console.error("Error loading test tools:", error);
+    return {};
+  }
+}
+
+// "automation.<domain>" -> "<domain>"; otherwise (e.g. a local dev server) fall back to the
+// CP DNS domain served by /get_env.
+function testToolsDomain() {
+  const host = window.location.hostname;
+  if (host.startsWith('automation.')) {
+    return host.substring('automation.'.length);
+  }
+  return ENV?.TP_AUTO_CP_DNS_DOMAIN || '';
+}
+
+function renderTestTools(installed) {
+  const domain = testToolsDomain();
+  const grid = document.getElementById('tools-grid');
+  const tpl = document.getElementById('tool-card-template');
+  grid.innerHTML = '';
+
+  const shown = domain ? TEST_TOOLS.filter(t => installed?.[t.key] === true) : [];
+  shown.forEach(t => {
+    const url = `https://${t.subdomain}.${domain}/`;
+    const card = tpl.content.cloneNode(true);
+    card.querySelector('.tool-card').dataset.tool = t.key;
+    card.querySelector('.tool-icon').classList.toggle('ao', t.iconClass === 'ao');
+    card.querySelector('.tool-icon i').className = t.icon;
+    card.querySelector('.tool-name').textContent = t.name;
+    card.querySelector('.tool-desc').textContent = t.desc;
+    card.querySelector('.tool-url').textContent = url;
+    card.querySelector('.tool-meta').textContent = `Detected: ${t.release} · deployed`;
+    card.querySelector('a.primary').href = url;
+    const copyButton = card.querySelector('button.copy');
+    copyButton.addEventListener('click', async () => {
+      // navigator.clipboard only exists on a secure origin (https or localhost).
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(url);
+        copied = true;
+      } catch (error) {
+        console.error("Copy URL failed:", error);
+      }
+      copyButton.innerHTML = copied
+        ? '<i class="fas fa-check"></i> Copied'
+        : '<i class="fas fa-xmark"></i> Copy failed';
+      setTimeout(() => { copyButton.innerHTML = '<i class="fas fa-copy"></i> Copy URL'; }, 1200);
+    });
+    grid.appendChild(card);
+  });
+
+  // Nothing installed -> no tab at all (not an empty tab). A #tab-tools deep link then
+  // falls back to the first tab.
+  $('#tab-tools-button').toggle(shown.length > 0);
+  if (shown.length === 0 && $('#tab-tools').hasClass('active')) {
+    activateTab('tab1');
+  }
 }
 
 const cliSettingKeys = [
@@ -1113,7 +1421,12 @@ async function loadDefaultDeployConfig() {
   await loadPayloadConfig('bwce');
 }
 
+// Only the most recent load may fill the textarea: a case change starts a load that nobody
+// awaits, and an older response arriving last would overwrite a newer one (PCP-28817).
+let payloadLoadSeq = 0;
+
 async function loadPayloadConfig(type) {
+  const seq = ++payloadLoadSeq;
   try {
     // Determine which payload file to load
     const payloadFile = type === 'flogo' ? 'flogo-payload.json' : (type === 'bw5ce' ? 'bw5ce-payload.json' : 'bwce-payload.json');
@@ -1124,6 +1437,9 @@ async function loadPayloadConfig(type) {
     const response = await fetch(jsonPath);
     if (response.ok) {
       const jsonContent = await response.text();
+      if (seq !== payloadLoadSeq) {
+        return false;  // a newer load owns the textarea
+      }
       // Pretty print JSON with 2-space indentation
       const jsonObject = JSON.parse(jsonContent);
       const formattedJson = JSON.stringify(jsonObject, null, 2);
@@ -1135,15 +1451,16 @@ async function loadPayloadConfig(type) {
         // Add simple syntax highlighting on input (only once)
         textarea.removeEventListener('input', handleJSONInput);
         textarea.addEventListener('input', handleJSONInput);
-      } else {
-        console.warn('TIBCOP_CLI_DEPLOY_CONFIG_FILE textarea not found');
+        return true;  // callers that must not run on a stale payload check this (PCP-28817)
       }
+      console.warn('TIBCOP_CLI_DEPLOY_CONFIG_FILE textarea not found');
     } else {
       console.warn(`Could not load ${payloadFile}, status: ${response.status}`);
     }
   } catch (error) {
     console.error(`Error loading ${type} deploy config:`, error);
   }
+  return false;
 }
 
 function handleJSONInput() {

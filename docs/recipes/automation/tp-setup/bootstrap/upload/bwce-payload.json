@@ -45,6 +45,6 @@
   "enableServiceMesh": false,
   "enableExecutionHistory": false,
   "tags": [
-    "cli-created"
+    "clicreated"
   ]
 }

@@ -22,8 +22,8 @@ meta:
     # elasticsearch
     GUI_TP_CONFIG_ES_NAMESPACE: "elastic-system"
     GUI_TP_ES_RELEASE_NAME: "dp-config-es"
-    GUI_TP_ECK_VERSION: "2.16.1"
-    GUI_TP_CONFIG_ES_VERSION: "8.17.3"
+    GUI_TP_ECK_VERSION: "3.5.0"
+    GUI_TP_CONFIG_ES_VERSION: "9.5.3"
     GUI_TP_CONFIG_CHART_VERSION: "^1.0.0"
     GUI_TP_CONFIG_ES_KIBANA_COUNT: 0
     GUI_TP_DEPLOY_ES: "true"
@@ -47,7 +47,7 @@ meta:
 
     # prometheus
     GUI_TP_PROMETHEUS_NAMESPACE: "prometheus-system"
-    GUI_TP_KUBE_PROMETHEUS_STACK_VERSION: "80.13.3"
+    GUI_TP_KUBE_PROMETHEUS_STACK_VERSION: "91.8.2"
     GUI_TP_KUBE_PROMETHEUS_STACK_ENABLE_GRAFANA: false
 
     # grafana
@@ -69,6 +69,13 @@ meta:
     GUI_TP_OPENSEARCH_SINGLE_NODE: true
     GUI_TP_OPENSEARCH_STORAGE_SIZE: "30Gi"
     GUI_TP_OPENSEARCH_ADMIN_PASSWORD: ""
+
+    # quickwit: Control Plane audit-history store (PCP-26760)
+    GUI_CP_AUDIT_STORE: "elasticsearch" # elasticsearch | quickwit. quickwit also installs cp-config-quickwit; select the same value in the CP pipeline
+    GUI_CP_INSTANCE_ID: "cp1" # the cp-config-quickwit NetworkPolicy admits only this Control Plane's namespaces
+    GUI_TP_QUICKWIT_NAMESPACE: "quickwit"
+    GUI_TP_CONFIG_QUICKWIT_CHART_VERSION: "^1.23.0-0" # caret range incl. the 1.23.0-alpha.N pre-releases. Never use '>': the provisioner eval's it as a redirect
+    GUI_TP_QUICKWIT_STORAGE_SIZE: "20Gi"
 
     # flow control
     GUI_TP_DEPLOY_ECK: true
@@ -152,6 +159,14 @@ meta:
     TP_OPENSEARCH_SINGLE_NODE: ${GUI_TP_OPENSEARCH_SINGLE_NODE:-true}
     TP_OPENSEARCH_STORAGE_SIZE: "${GUI_TP_OPENSEARCH_STORAGE_SIZE}"
     TP_OPENSEARCH_ADMIN_PASSWORD: "${GUI_TP_OPENSEARCH_ADMIN_PASSWORD}"
+
+    # quickwit (CP audit-history store). CP_AUDIT_STORE must be declared before TP_DEPLOY_QUICKWIT.
+    CP_AUDIT_STORE: ${GUI_CP_AUDIT_STORE:-elasticsearch} # elasticsearch | quickwit
+    CP_INSTANCE_ID: ${GUI_CP_INSTANCE_ID:-cp1}
+    TP_QUICKWIT_NAMESPACE: "${GUI_TP_QUICKWIT_NAMESPACE:-quickwit}"
+    TP_CONFIG_QUICKWIT_CHART_VERSION: "${GUI_TP_CONFIG_QUICKWIT_CHART_VERSION:-^1.23.0-0}"
+    TP_QUICKWIT_STORAGE_SIZE: "${GUI_TP_QUICKWIT_STORAGE_SIZE:-20Gi}"
+    TP_DEPLOY_QUICKWIT: $(if [[ "${CP_AUDIT_STORE}" == "quickwit" ]]; then echo true; else echo false; fi)
 
     # flow control
     TP_DEPLOY_ECK: ${GUI_TP_DEPLOY_ECK:-true}
@@ -277,6 +292,33 @@ helmCharts:
       base64Encoded: false
       skip: false
       content: |
+        # PCP-26865: the MCP Hub test console's tp-o11y-service package reads E2E_ES_PASSWORD from Secret
+        # o11y-service-e2e-credentials, which the console's hook in tp-base-on-prem.yaml creates. That hook
+        # runs before this Elasticsearch exists, so a fresh install gets the password here. Only into an
+        # existing Secret that has none (a value set by hand is kept), never echoed, and best-effort: the
+        # subshell never changes this hook's result.
+        (
+          _o11y_ns="test-console" # TP_MCP_TEST_CONSOLE_NAMESPACE in tp-base-on-prem.yaml
+          _o11y="$(kubectl get secret o11y-service-e2e-credentials -n "${_o11y_ns}" --ignore-not-found -o name)" || exit 0
+          [ -n "${_o11y}" ] || exit 0
+          _has="$(kubectl get secret o11y-service-e2e-credentials -n "${_o11y_ns}" -o jsonpath='{.data.E2E_ES_PASSWORD}')" || exit 0
+          [ -z "${_has}" ] || exit 0
+          # ECK writes the elastic user's Secret once it reconciles the cluster: wait up to 2 minutes.
+          _es_b64=""
+          for _i in $(seq 1 24); do
+            _es_b64="$(kubectl get secret ${TP_ES_RELEASE_NAME}-es-elastic-user -n ${TP_CONFIG_ES_NAMESPACE} --ignore-not-found -o jsonpath='{.data.elastic}')" || _es_b64=""
+            [ -n "${_es_b64}" ] && break
+            sleep 5
+          done
+          if [ -z "${_es_b64}" ]; then
+            echo "WARN: no ${TP_ES_RELEASE_NAME}-es-elastic-user Secret; o11y-service-e2e-credentials stays without E2E_ES_PASSWORD"
+            exit 0
+          fi
+          kubectl patch secret o11y-service-e2e-credentials -n "${_o11y_ns}" --type=merge \
+            -p "{\"data\":{\"E2E_ES_PASSWORD\":\"${_es_b64}\"}}" >/dev/null \
+            && echo "Added E2E_ES_PASSWORD to o11y-service-e2e-credentials"
+          exit 0
+        )
         # elastic
         kubectl get secret ${TP_ES_RELEASE_NAME}-es-http-ca-internal -n ${TP_CONFIG_ES_NAMESPACE} -o jsonpath='{.data.tls\.crt}' | base64 -d > ca.crt
         kubectl get configmap es-ca-cert -n ${TP_CONFIG_ES_NAMESPACE} || kubectl create configmap es-ca-cert --from-file=ca.crt=ca.crt -n ${TP_CONFIG_ES_NAMESPACE}
@@ -297,10 +339,14 @@ helmCharts:
   values:
     keepPrevious: true
     content: |
+      crds:
+        upgradeJob:
+          enabled: true
       grafana:
         enabled: ${TP_KUBE_PROMETHEUS_STACK_ENABLE_GRAFANA}
-        plugins:
-          - grafana-piechart-panel
+        # grafana-piechart-panel is an Angular plugin and does not load on
+        # Grafana 13 (bundled from chart 84+); cleared on the 91.8.2 upgrade.
+        plugins: []
         ingress:
           enabled: ${TP_DEPLOY_GRAFANA_INGRESS}
           ingressClassName: ${TP_INGRESS_CLASS}
@@ -312,6 +358,10 @@ helmCharts:
           enabled: false
       prometheus:
         prometheusSpec:
+          # pin the Prometheus server to the 3.13 LTS line; chart 91.8.2 defaults
+          # to the non-LTS v3.14.0. Operator v0.94.1 supports 3.13.x.
+          image:
+            tag: v3.13.4-distroless
           enableRemoteWriteReceiver: true
           remoteWriteDashboards: true
           additionalScrapeConfigs:
@@ -482,3 +532,39 @@ helmCharts:
         echo "Waiting for OpenSearch statefulsets to be ready..."
         kubectl rollout status statefulset -n ${TP_OPENSEARCH_NAMESPACE} -l app.kubernetes.io/name=opensearch --timeout=10m
         echo "OpenSearch statefulsets are ready"
+- name: cp-config-quickwit # single-node Quickwit as the CP audit-history store (GUI_CP_AUDIT_STORE=quickwit)
+  version: ${TP_CONFIG_QUICKWIT_CHART_VERSION}
+  condition: ${TP_DEPLOY_QUICKWIT}
+  namespace: ${TP_QUICKWIT_NAMESPACE}
+  releaseName: cp-config-quickwit
+  repo:
+    helm:
+      url: ${TP_CHART_REPO}
+      username: "${TP_CHART_REPO_USER_NAME}"
+      password: "${TP_CHART_REPO_TOKEN}"
+  values:
+    keepPrevious: true
+    content: |
+      # The CP reaches it at http://quickwit.${TP_QUICKWIT_NAMESPACE}.svc.cluster.local:7280 (fixed Service name).
+      networkPolicy:
+        controlPlaneInstanceId: "${CP_INSTANCE_ID}"
+      storage:
+        storageClass: "${TP_STORAGE_CLASS}"
+        size: "${TP_QUICKWIT_STORAGE_SIZE}"
+  cluster:
+    names:
+      - ${TP_CLUSTER_NAME}
+  flags:
+    wait: true
+    timeout: 30m
+    createNamespace: false
+  hooks:
+    preDeploy:
+      ignoreErrors: false
+      base64Encoded: false
+      skip: false
+      content: |
+        # Idempotent (a re-run must not fail on an existing namespace). The label lets the CP
+        # NetworkPolicies (global.tibco.createNetworkPolicy) reach Quickwit in this namespace.
+        kubectl get namespace ${TP_QUICKWIT_NAMESPACE} >/dev/null 2>&1 || kubectl create namespace ${TP_QUICKWIT_NAMESPACE}
+        kubectl label namespace ${TP_QUICKWIT_NAMESPACE} networking.platform.tibco.com/non-cp-ns=enable --overwrite

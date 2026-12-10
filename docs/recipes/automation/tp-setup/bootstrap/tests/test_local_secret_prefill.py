@@ -38,7 +38,6 @@ import urllib.request
 
 import pytest
 from werkzeug.serving import make_server
-from playwright.sync_api import sync_playwright
 
 import server as hub_server
 
@@ -68,18 +67,17 @@ def hub_base_url():
 
 
 @pytest.fixture()
-def page():
+def page(playwright):
     """A fresh, isolated browser context/page (own localStorage) per test."""
     headless = os.getenv("HEADLESS", "true").lower() != "false"
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=headless)
-        context = browser.new_context()
-        pg = context.new_page()
-        try:
-            yield pg
-        finally:
-            context.close()
-            browser.close()
+    browser = playwright.chromium.launch(headless=headless)
+    context = browser.new_context()
+    pg = context.new_page()
+    try:
+        yield pg
+    finally:
+        context.close()
+        browser.close()
 
 
 def test_secret_fields_prefill_from_local_storage(hub_base_url, page):

@@ -36,13 +36,13 @@ RUN ln -sf /usr/bin/yq /usr/local/bin/yq4
 # The following are for recipe meta.tools compatibility
 # yq 4 utility https://github.com/mikefarah/yq/releases
 ARG YQ_VERSION_440
-ENV YQ_VERSION_440=${YQ_VERSION_440:-"v4.50.1"}
+ENV YQ_VERSION_440=${YQ_VERSION_440:-"v4.54.3"}
 RUN CMD_NAME=yq && \
     curl -sSLo /usr/local/bin/${CMD_NAME}-4.40 "https://github.com/mikefarah/${CMD_NAME}/releases/download/${YQ_VERSION_440}/${CMD_NAME}_${TARGETOS}_${TARGETARCH}" && \
     chmod +x /usr/local/bin/${CMD_NAME}-4.40
 
 # vcluster for vcluster https://github.com/loft-sh/vcluster/releases
-ARG VCLUSTER_VERSION=v0.30.4
+ARG VCLUSTER_VERSION=v0.38.0
 RUN export CMD_NAME=vcluster && \
     curl --silent --location -o /tmp/${CMD_NAME} "https://github.com/loft-sh/vcluster/releases/download/${VCLUSTER_VERSION}/${CMD_NAME}-${TARGETOS}-${TARGETARCH}" && \
     chmod +x /tmp/${CMD_NAME} && mv /tmp/${CMD_NAME} /usr/local/bin/${CMD_NAME}-${VCLUSTER_VERSION} && \
@@ -51,7 +51,7 @@ RUN export CMD_NAME=vcluster && \
 
 # helm https://github.com/helm/helm/releases
 ARG HELM_VERSION_319
-ENV HELM_VERSION_319=${HELM_VERSION_319:-"v3.19.4"}
+ENV HELM_VERSION_319=${HELM_VERSION_319:-"v3.19.5"}
 RUN CMD_NAME=helm && \
     curl -sL "https://get.helm.sh/${CMD_NAME}-${HELM_VERSION_319}-${TARGETOS}-${TARGETARCH}.tar.gz" | tar xz -C /tmp && \
     chmod +x /tmp/${TARGETOS}-${TARGETARCH}/${CMD_NAME} && mv -f /tmp/${TARGETOS}-${TARGETARCH}/${CMD_NAME} /usr/local/bin/${CMD_NAME}-3.19 && \
@@ -59,34 +59,32 @@ RUN CMD_NAME=helm && \
 
 # helm https://github.com/helm/helm/releases
 ARG HELM_VERSION_404
-ENV HELM_VERSION_404=${HELM_VERSION_404:-"v4.0.4"}
+ENV HELM_VERSION_404=${HELM_VERSION_404:-"v4.0.5"}
 RUN CMD_NAME=helm && \
     curl -sL "https://get.helm.sh/${CMD_NAME}-${HELM_VERSION_404}-${TARGETOS}-${TARGETARCH}.tar.gz" | tar xz -C /tmp && \
     chmod +x /tmp/${TARGETOS}-${TARGETARCH}/${CMD_NAME} && mv -f /tmp/${TARGETOS}-${TARGETARCH}/${CMD_NAME} /usr/local/bin/${CMD_NAME}-4.0
 
 # kubectl https://kubernetes.io/releases/
-ARG KUBECTL_VERSION_133
-ENV KUBECTL_VERSION_133=${KUBECTL_VERSION_133:-"v1.33.13"}
-RUN CMD_NAME=kubectl && \
-    curl -sLO https://dl.k8s.io/release/${KUBECTL_VERSION_133}/bin/${TARGETOS}/${TARGETARCH}/${CMD_NAME} && \
-    chmod +x ./${CMD_NAME} && mv -f ./${CMD_NAME} /usr/local/bin/${CMD_NAME}-1.33
-
-# kubectl https://kubernetes.io/releases/
-ARG KUBECTL_VERSION_134
-ENV KUBECTL_VERSION_134=${KUBECTL_VERSION_134:-"v1.34.11"}
-RUN CMD_NAME=kubectl && \
-    curl -sLO https://dl.k8s.io/release/${KUBECTL_VERSION_134}/bin/${TARGETOS}/${TARGETARCH}/${CMD_NAME} && \
-    chmod +x ./${CMD_NAME} && mv -f ./${CMD_NAME} /usr/local/bin/${CMD_NAME}-1.34
-
-# kubectl https://kubernetes.io/releases/
 # 1.35 is the image default: recipes that pin no version get it, it matches the
 # clusters these recipes target, and it stays inside kubectl's +/-1 skew for
-# 1.34/1.35/1.36. The default used to be 1.33, which went EOL in June 2026.
+# 1.35/1.36/1.37.
 ARG KUBECTL_VERSION_135
-ENV KUBECTL_VERSION_135=${KUBECTL_VERSION_135:-"v1.35.8"}
+ENV KUBECTL_VERSION_135=${KUBECTL_VERSION_135:-"v1.35.10"}
 RUN CMD_NAME=kubectl && \
     curl -sLO https://dl.k8s.io/release/${KUBECTL_VERSION_135}/bin/${TARGETOS}/${TARGETARCH}/${CMD_NAME} && \
     chmod +x ./${CMD_NAME} && mv -f ./${CMD_NAME} /usr/local/bin/${CMD_NAME}-1.35 && \
     ln -sf /usr/local/bin/${CMD_NAME}-1.35 /usr/local/bin/kubectl
+
+ARG KUBECTL_VERSION_136
+ENV KUBECTL_VERSION_136=${KUBECTL_VERSION_136:-"v1.36.6"}
+RUN CMD_NAME=kubectl && \
+    curl -sLO https://dl.k8s.io/release/${KUBECTL_VERSION_136}/bin/${TARGETOS}/${TARGETARCH}/${CMD_NAME} && \
+    chmod +x ./${CMD_NAME} && mv -f ./${CMD_NAME} /usr/local/bin/${CMD_NAME}-1.36
+
+ARG KUBECTL_VERSION_137
+ENV KUBECTL_VERSION_137=${KUBECTL_VERSION_137:-"v1.37.2"}
+RUN CMD_NAME=kubectl && \
+    curl -sLO https://dl.k8s.io/release/${KUBECTL_VERSION_137}/bin/${TARGETOS}/${TARGETARCH}/${CMD_NAME} && \
+    chmod +x ./${CMD_NAME} && mv -f ./${CMD_NAME} /usr/local/bin/${CMD_NAME}-1.37
 
 CMD ["/bin/bash"]

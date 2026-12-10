@@ -100,6 +100,9 @@ class StubLocator:
     def all_inner_texts(self):
         return self.page.all_inner_texts.get(self.selector, [])
 
+    def get_attribute(self, name, **_kwargs):
+        return self.page.attributes.get((self.selector, name))
+
     def is_visible(self):
         matches = self.page.match_count(self)
         if matches > 1 and self.selector not in self.page.first_used:
@@ -241,6 +244,7 @@ class StubPage:
         self.key_presses = []
         self.inserted_text = []
         self.all_inner_texts = {}   # selector -> list of row texts, for dropdown reads
+        self.attributes = {}        # (selector, attribute name) -> value; unset reads as None
         self.keyboard = StubKeyboard(self)
 
     # --- DOM description -------------------------------------------------------------
@@ -261,6 +265,10 @@ class StubPage:
 
     def set_count(self, selector, n):
         self.counts[selector] = n
+        return self
+
+    def set_attribute(self, selector, name, value):
+        self.attributes[(selector, name)] = value
         return self
 
     def time_out_wait_for(self, selector, state="detached"):

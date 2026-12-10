@@ -58,7 +58,11 @@ EMS_REGISTER_BUTTON_NAME = "Register New Instances"
 # 30s timeout into a strict-mode violation. The accessible name is unique on both.
 EMS_REGISTER_BUTTON_LEGACY = ".pl-button__label"
 
-EMS_DIALOG = "section.gemsModalDialog"
+# The dialog root comes from the msg UI bundle (/msg/apps/tibco-gems.js), which ships with
+# the msg chart rather than with core-web-server: CP 1.21 renders section.gemsModalDialog,
+# the 1.22 bundle (msg-cp-ui-contrib 1.22.0-11) a PrimeNG div.p-dialog.tibco-gems. Both
+# roots stay, because the bundle version, not the CP UI build, decides which one appears.
+EMS_DIALOG = ":is(section.gemsModalDialog, div.p-dialog.tibco-gems[role='dialog'])"
 # Present only in the 1.21 dialog - this is what the branch is taken on.
 EMS_YAML_EDITOR = f"{EMS_DIALOG} #yaml-editor"
 # Hidden (0x0, class _hidden_*) behind a <label for="yaml-input">Upload YAML</label>.
@@ -136,13 +140,33 @@ def build_ems_registration_yaml(server_group_name, client_url, monitor_url, user
 # marker would make an idempotency re-run skip the very code it is meant to verify.
 _GRANTED_IN_RUN: set[tuple[str, str]] = set()
 
+# Rail item ids per left-submenu label, so callers keep the labels both builds share; the rail
+# labels themselves carry a product qualifier ("Agents (BW & BE)"). "Domains" is the master
+# landing of the "Data Plane configuration" header button.
+CT_RAIL_PATHS = {
+    "Agents": ("products-menu-item", "tea-agents-menu-item"),
+    "Domains": ("products-menu-item", "domains-menu-item"),
+    "Messaging": ("products-menu-item", "messaging-item"),
+    "Observability": ("configuration-menu-item", "observability-item", "observability-item-configuration"),
+}
+
 class PageObjectBMDPConfiguration(PageObjectDataPlane):
 
     def __init__(self, page):
         super().__init__(page)
 
+    @staticmethod
+    def ct_rail_path(sub_menu_name):
+        if sub_menu_name not in CT_RAIL_PATHS:
+            raise ValueError(f"No Control Tower rail item for side menu '{sub_menu_name}'")
+        return CT_RAIL_PATHS[sub_menu_name]
+
     def goto_dataplane_config(self):
         ColorLogger.info(f"Going to Data plane Configuration page...")
+        if self.detect_dp_shell_ui():
+            self.goto_dp_rail_item(*self.ct_rail_path("Domains"))
+            self.page.wait_for_timeout(500)
+            return
         self.page.locator("button", has_text="Data Plane configuration").wait_for(state="visible")
         self.page.locator("button", has_text="Data Plane configuration").click()
         print("Clicked 'BMDP configuration' button")
@@ -150,6 +174,10 @@ class PageObjectBMDPConfiguration(PageObjectDataPlane):
 
     def goto_dataplane_config_sub_menu(self, sub_menu_name = ""):
         ColorLogger.info(f"Going to Data plane config -> '{sub_menu_name}' side menu")
+        if self.detect_dp_shell_ui():
+            self.goto_dp_rail_item(*self.ct_rail_path(sub_menu_name))
+            self.page.wait_for_timeout(500)
+            return
         self.page.locator("#left-sub-menu .menu-item-text", has_text=sub_menu_name).click()
         print(f"Clicked '{sub_menu_name}' left side menu")
         self.page.wait_for_timeout(500)
@@ -274,14 +302,16 @@ class PageObjectBMDPConfiguration(PageObjectDataPlane):
             print(f"Filled Domain Name: {ENV.TP_AUTO_K8S_BMDP_BW5_RVDM}")
 
             # select message transport from dropdown
-            self.page.locator(".pl-select__toggle").click()
-            self.page.locator("li.pl-select-menu__item", has_text="RV").click()
+            # tibco-select puts the id on the PrimeNG combobox, whose options render in an
+            # overlay appended to body.
+            self.page.locator(".pl-select__toggle, #transport-select").first.click()
+            self.page.locator("li.pl-select-menu__item, li.p-select-option", has_text="RV").click()
             print("Selected 'RV' from dropdown")
             self.page.fill("#rvService-input", ENV.TP_AUTO_K8S_BMDP_BW5_RVDM_RV_SERVICE)
             self.page.fill("#rvNetwork-input", ENV.TP_AUTO_K8S_BMDP_BW5_RVDM_RV_NETWORK)
             self.page.fill("#rvDaemon-input", ENV.TP_AUTO_K8S_BMDP_BW5_RVDM_RV_DAEMON)
             print(f"Filled RV Service: {ENV.TP_AUTO_K8S_BMDP_BW5_RVDM_RV_SERVICE}, RV Network: {ENV.TP_AUTO_K8S_BMDP_BW5_RVDM_RV_NETWORK}, RV Daemon: {ENV.TP_AUTO_K8S_BMDP_BW5_RVDM_RV_DAEMON}")
-            self.page.locator(".pl-button.pl-button--primary", has_text="Add Domain").click()
+            self.page.locator(".pl-button.pl-button--primary, domain-config-modal .domain-config-submit button", has_text="Add Domain").click()
             self.page.wait_for_timeout(5000)
             domain_banner = self.page.locator(".pl-notification__message").inner_text()
             #add domain to report no matter success or failed
@@ -309,14 +339,16 @@ class PageObjectBMDPConfiguration(PageObjectDataPlane):
             print(f"Filled Domain Name: {ENV.TP_AUTO_K8S_BMDP_BW5_EMSDM}")
 
             # select message transport from dropdown
-            self.page.locator(".pl-select__toggle").click()
-            self.page.locator("li.pl-select-menu__item", has_text="EMS").click()
+            # tibco-select puts the id on the PrimeNG combobox, whose options render in an
+            # overlay appended to body.
+            self.page.locator(".pl-select__toggle, #transport-select").first.click()
+            self.page.locator("li.pl-select-menu__item, li.p-select-option", has_text="EMS").click()
             print("Selected 'EMS' from dropdown")
             self.page.fill("#emsServerUrl-input", ENV.TP_AUTO_K8S_BMDP_BW5_EMS_SERVER_URL)
             self.page.fill("#emsUserName-input", ENV.TP_AUTO_K8S_BMDP_BW5_EMS_USERNAME)
             self.page.fill("#emsPassword-input", ENV.TP_AUTO_K8S_BMDP_BW5_EMS_PASSWORD)
-            print(f"Filled EMS Server URL: {ENV.TP_AUTO_K8S_BMDP_BW5_EMS_SERVER_URL}, EMS User: {ENV.TP_AUTO_K8S_BMDP_BW5_EMS_USERNAME}, EMS Password: {ENV.TP_AUTO_K8S_BMDP_BW5_EMS_PASSWORD}")
-            self.page.locator(".pl-button.pl-button--primary", has_text="Add Domain").click()
+            print(f"Filled EMS Server URL: {ENV.TP_AUTO_K8S_BMDP_BW5_EMS_SERVER_URL}, EMS User: {ENV.TP_AUTO_K8S_BMDP_BW5_EMS_USERNAME}, EMS Password: ***")
+            self.page.locator(".pl-button.pl-button--primary, domain-config-modal .domain-config-submit button", has_text="Add Domain").click()
             self.page.wait_for_timeout(5000)
             domain_banner = self.page.locator(".pl-notification__message").inner_text()
             #add domain to report no matter success or failed
@@ -1053,4 +1085,4 @@ class PageObjectBMDPConfiguration(PageObjectDataPlane):
             print(f"Fill {query_service_type} User: {username}")
         if password != "":
             self.page.fill("#password-input", password)
-            print(f"Fill {query_service_type} Password: {password}")
+            print(f"Fill {query_service_type} Password: ***")

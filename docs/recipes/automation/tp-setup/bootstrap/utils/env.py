@@ -201,6 +201,15 @@ class EnvConfig:
     # self-signed certificate
     TP_IS_CERT_SELF_SIGNED = os.environ.get("TP_IS_CERT_SELF_SIGNED", "false").lower() == "true"
 
+    # DP route resources (PCP-26940), CLI mode. When the controller is set, the k8s DP is registered through the CP API
+    # with `route-resources` (tibcop has no flag for them): the CP stores them as the DP's system INGRESS resource
+    # instance, so capabilities get their private route from it. All empty (the default) = registered with tibcop,
+    # built-in routing. Controller: openshiftRouter. Service DNS: the router's in-cluster service WITHOUT a port (the
+    # chart appends :80). Fqdn: optional; the CP sets dp-<dataPlaneId>.platform.local on a hybrid-connectivity DP.
+    TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER = os.environ.get("TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER") or ""
+    TP_AUTO_DP_ROUTE_CONTROLLER_SERVICE_DNS = os.environ.get("TP_AUTO_DP_ROUTE_CONTROLLER_SERVICE_DNS") or ""
+    TP_AUTO_DP_ROUTE_INGRESS_FQDN = os.environ.get("TP_AUTO_DP_ROUTE_INGRESS_FQDN") or ""
+
     # activation url
     TP_ACTIVATION_SERVER_CERT_HOSTNAME = os.environ.get("TP_ACTIVATION_SERVER_CERT_HOSTNAME") or ""
     TP_ACTIVATION_SERVER_PORT = os.environ.get("TP_ACTIVATION_SERVER_PORT") or "7070"
@@ -323,6 +332,17 @@ class EnvConfig:
     TP_AUTO_INGRESS_CONTROLLER_TIBCOHUB = os.environ.get("TP_AUTO_INGRESS_CONTROLLER_TIBCOHUB") or f"{TP_AUTO_INGRESS_CONTROLLER}-{TP_AUTO_CP_DNS_DOMAIN_PREFIX_TIBCOHUB}"
     TP_AUTO_INGRESS_CONTROLLER_INFRA_MCP_SERVER = os.environ.get("TP_AUTO_INGRESS_CONTROLLER_INFRA_MCP_SERVER") or f"{TP_AUTO_INGRESS_CONTROLLER}-{TP_AUTO_CP_DNS_DOMAIN_PREFIX_INFRA_MCP_SERVER}"
     TP_AUTO_INGRESS_CONTROLLER_SPRINGBOOT = os.environ.get("TP_AUTO_INGRESS_CONTROLLER_SPRINGBOOT") or f"{TP_AUTO_INGRESS_CONTROLLER}-{TP_AUTO_CP_DNS_DOMAIN_PREFIX_SPRINGBOOT}"
+    # MCP Hub gateway ingress (PCP-26940): the INGRESS resource the Hub's Register-Gateway wizard creates (mcp-<dp>).
+    # Each defaults to what the wizard always used (the global ingress controller / class and mcp-hub-<dp>.<CP domain>), so
+    # every other flow is unchanged. OpenShift sets openshiftRouter, openshift-default and the router's apps domain, so the
+    # gateway's public side is an OpenShift Route while the CP and the other capabilities stay on the global controller.
+    TP_AUTO_MCP_HUB_INGRESS_CONTROLLER = os.environ.get("TP_AUTO_MCP_HUB_INGRESS_CONTROLLER") or TP_AUTO_INGRESS_CONTROLLER
+    # True only when the Hub controller is set on its own. Then a dialog without that option stops the run; with the global
+    # default only a warning is logged and the dialog keeps its default option, as before (other recipes' controllers, for
+    # example netscaler or istio, may not be in the dialog's list).
+    TP_AUTO_MCP_HUB_INGRESS_CONTROLLER_EXPLICIT = bool(os.environ.get("TP_AUTO_MCP_HUB_INGRESS_CONTROLLER"))
+    TP_AUTO_MCP_HUB_INGRESS_CLASS_NAME = os.environ.get("TP_AUTO_MCP_HUB_INGRESS_CLASS_NAME") or TP_AUTO_INGRESS_CONTROLLER_CLASS_NAME
+    TP_AUTO_MCP_HUB_FQDN_DOMAIN = os.environ.get("TP_AUTO_MCP_HUB_FQDN_DOMAIN") or TP_AUTO_CP_DNS_DOMAIN
     # TP_AUTO_INGRESS_CONTROLLER_KEYS = os.environ.get("TP_AUTO_INGRESS_CONTROLLER_KEYS") or ""
     # TP_AUTO_INGRESS_CONTROLLER_VALUES = os.environ.get("TP_AUTO_INGRESS_CONTROLLER_VALUES") or ""
     # gateway API config
@@ -388,11 +408,11 @@ class EnvConfig:
         if not os.environ.get("DP_USER_EMAIL"):
             ColorLogger.warning(f"DP_USER_EMAIL is not set, will use default: {self.DP_USER_EMAIL}")
         if not os.environ.get("DP_USER_PASSWORD"):
-            ColorLogger.warning(f"DP_USER_PASSWORD is not set, will use default: {self.DP_USER_PASSWORD}")
+            ColorLogger.warning("DP_USER_PASSWORD is not set, will use the built-in default")
         if not os.environ.get("CP_ADMIN_EMAIL"):
             ColorLogger.warning(f"CP_ADMIN_EMAIL is not set, will use default: {self.CP_ADMIN_EMAIL}")
         if not os.environ.get("CP_ADMIN_PASSWORD"):
-            ColorLogger.warning(f"CP_ADMIN_PASSWORD is not set, will use default: {self.CP_ADMIN_PASSWORD}")
+            ColorLogger.warning("CP_ADMIN_PASSWORD is not set, will use the built-in default")
 
         if self.TP_ACTIVATION_ZIP_FILE_BASE64:
             activation_file = Helper.get_file_fullpath_in_upload_folder(self.TP_ACTIVATION_FILENAME)
@@ -422,5 +442,23 @@ class EnvConfig:
             if name.startswith(_PROVISION_FLAG_PREFIX)
         }
         return unsatisfiable_capabilities(self.TP_AUTO_IS_CREATE_DP, provision_flags)
+
+    def check_dp_route_resources_need_cli(self):
+        """Describe the conflict when DP route resources are requested for a Data Plane the GUI would register.
+
+        TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER is applied at registration through the CP API, which only the CLI path
+        (TP_AUTO_USE_CLI=true) does; the GUI wizard cannot send route-resources. Running on would build the Data Plane on
+        the built-in routing and exit 0 while every capability renders Ingresses the OpenShift router does not serve.
+
+        Returns the message, or None when there is no conflict. It does not log or exit: the caller decides how to die.
+        """
+        if self.TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER and self.TP_AUTO_IS_CREATE_DP and not self.TP_AUTO_USE_CLI:
+            return (
+                "TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER is set, but this run registers the Data Plane through the GUI "
+                "(TP_AUTO_USE_CLI is false), and the GUI wizard cannot send route resources: the Data Plane would be "
+                "built on the built-in routing. Set GUI_TP_AUTO_USE_CLI=true, or leave the TP_AUTO_DP_ROUTE_* variables "
+                "(ingress option 8 sets them) empty."
+            )
+        return None
 
 ENV = EnvConfig()

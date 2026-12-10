@@ -61,18 +61,18 @@ class PageObjectDataPlanePulsar(PageObjectDataPlane):
 
             # step1: Resources
             if self.page.locator('#message-storage-resource-table').is_visible():
-                self.page.locator('#message-storage-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)).locator('label').wait_for(state="visible")
-                self.page.locator('#message-storage-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)).locator('label').click()
+                self.page.locator('#message-storage-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)).wait_for(state="visible")
+                self.select_resource_row(self.page.locator('#message-storage-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)))
                 print(f"Selected '{ENV.TP_AUTO_STORAGE_CLASS}' Message Storage")
 
             if self.page.locator('#journal-storage-resource-table').is_visible():
-                self.page.locator('#journal-storage-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)).locator('label').wait_for(state="visible")
-                self.page.locator('#journal-storage-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)).locator('label').click()
+                self.page.locator('#journal-storage-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)).wait_for(state="visible")
+                self.select_resource_row(self.page.locator('#journal-storage-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)))
                 print(f"Selected '{ENV.TP_AUTO_STORAGE_CLASS}' Journal Storage")
 
             if self.page.locator('#log-storage-resource-table').is_visible():
-                self.page.locator('#log-storage-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)).locator('label').wait_for(state="visible")
-                self.page.locator('#log-storage-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)).locator('label').click()
+                self.page.locator('#log-storage-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)).wait_for(state="visible")
+                self.select_resource_row(self.page.locator('#log-storage-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)))
                 print(f"Selected '{ENV.TP_AUTO_STORAGE_CLASS}' Log Storage")
 
             self.page.locator("#btnNextCapabilityProvision", has_text="Next").click()

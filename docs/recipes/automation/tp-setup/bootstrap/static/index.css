@@ -898,3 +898,176 @@ select#cliAutoCase.advanced-mode-active {
   border-top: 2px solid var(--border-light);
 }
 
+
+/* ========== Test Tools tab (PCP-25543) ========== */
+.tools-intro {
+  color: var(--text-muted);
+  font-size: var(--text-md);
+  margin: 0 0 var(--space-3);
+}
+
+/* PCP-28817: "· CLI ✓" legend and the hint under the GUI Automation case dropdown. */
+.cli-recommend-legend {
+  display: block;
+  margin-top: var(--space-1, 0.25rem);
+  color: #666;
+}
+
+.cli-recommend-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--primary-light);
+  border: 1px solid var(--primary-color);
+  border-radius: var(--radius-md);
+}
+
+.cli-recommend-hint[hidden] {
+  display: none;
+}
+
+.cli-recommend-hint strong,
+.cli-recommend-hint .fa-lightbulb {
+  color: var(--primary-color);
+}
+
+.cli-recommend-hint button {
+  flex: none;
+  white-space: nowrap;
+  margin: 0;
+  font-size: var(--text-base);
+  background: var(--primary-color);
+  color: white;
+}
+
+.cli-recommend-hint button:hover {
+  background: var(--primary-hover);
+}
+
+.tools-warning {
+  display: flex;
+  gap: var(--space-2);
+  align-items: flex-start;
+  background: var(--warning-light);
+  border-left: 4px solid var(--warning-color);
+  border-radius: var(--radius-md);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-base);
+  color: #6b5300;
+  margin-bottom: var(--space-4);
+}
+
+.tools-warning > i {
+  margin-top: 2px;
+}
+
+.tools-grid {
+  display: grid;
+  /* 480px keeps a tool URL (e.g. https://agent-orchestrator.localhost.dataplanes.pro/) on one
+     line; min(..., 100%) still lets a card shrink to the screen on a narrow window. */
+  grid-template-columns: repeat(auto-fill, minmax(min(480px, 100%), 1fr));
+  gap: var(--space-4);
+}
+
+.tool-card {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+  background: white;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  transition: box-shadow var(--transition-fast), transform var(--transition-fast);
+}
+
+.tool-card:hover {
+  box-shadow: var(--shadow-md);
+  transform: translateY(-1px);
+}
+
+.tool-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.tool-icon {
+  width: 2.6rem;
+  height: 2.6rem;
+  border-radius: var(--radius-md);
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: white;
+  font-size: 1.2rem;
+  background: var(--primary-gradient);
+}
+
+.tool-icon.ao {
+  background: linear-gradient(135deg, #6f42c1, #4b2a8a);
+}
+
+.tool-name {
+  font-weight: 600;
+  font-size: var(--text-2xl);
+  margin: 0;
+}
+
+.tool-badge {
+  margin-left: auto;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .03em;
+  color: #1e6b34;
+  background: var(--success-light);
+  border-radius: var(--radius-xl);
+  padding: 2px var(--space-2);
+}
+
+.tool-desc {
+  font-size: var(--text-base);
+  color: var(--text-muted-light);
+  margin: 0;
+}
+
+.tool-url {
+  font-family: monospace;
+  font-size: var(--text-sm);
+  background: var(--bg-light);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-sm);
+  padding: var(--space-1) var(--space-2);
+  word-break: break-all;
+}
+
+.tool-meta {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.tool-actions {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: auto;
+  padding-top: var(--space-2);
+}
+
+.tool-actions a.button,
+.tool-actions button {
+  margin: 0;
+  font-size: var(--text-base);
+}
+
+.tool-actions .primary {
+  background: var(--primary-color);
+  color: white;
+}
+
+.tool-actions .primary:hover {
+  background: var(--primary-hover);
+}
