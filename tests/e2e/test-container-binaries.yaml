@@ -22,34 +22,33 @@
 # === Cloud Provider CLIs ===
 # Binary                              Version
 # ------                              -------
-# aws                                 aws-cli/2.32.31 Python/3.12.11
-# az                                  2.81.0
-# gcloud                              Google Cloud SDK 551.0.0
-# eksctl                              0.221.0
-# docker-credential-ecr-login         0.11.0
+# aws                                 aws-cli/2.42.3 Python/3.12.11
+# az                                  2.93.0
+# gcloud                              Google Cloud SDK 594.0.1
+# eksctl                              0.232.0
+# docker-credential-ecr-login         0.13.0
 #
 # === Utility Tools ===
 # Binary                              Version
 # ------                              -------
-# cue                                 cue version v0.15.3
-# yq                                  yq (https://github.com/mikefarah/yq/) version v4.50.1
-# vcluster                            vcluster version 0.30.4
-# oc                                  Client Version: 4.18.20
+# cue                                 cue version v0.18.0
+# yq                                  yq (https://github.com/mikefarah/yq/) version v4.54.3
+# vcluster                            vcluster version 0.38.0
+# oc                                  Client Version: 4.18.26
 #
 # === Helm Versions ===
 # Binary                              Version
 # ------                              -------
-# helm (default -> helm-3.19)         v3.19.4
-# helm-3.19                           v3.19.4
-# helm-4.0                            v4.0.4
+# helm (default -> helm-3.19)         v3.19.5
+# helm-3.19                           v3.19.5
+# helm-4.0                            v4.0.5
 #
 # === Kubectl Versions ===
 # Binary                              Version
 # ------                              -------
-# kubectl (default -> kubectl-1.33)   v1.33.7
-# kubectl-1.33                        v1.33.7
-# kubectl-1.34                        v1.34.3
-# kubectl-1.35                        v1.35.8
+# kubectl (default -> kubectl-1.35)   v1.35.10
+# kubectl-1.36                        v1.36.6
+# kubectl-1.37                        v1.37.2
 apiVersion: v1
 kind: generic-runner
 meta:
@@ -61,7 +60,7 @@ meta:
     RUN1: true
   tools:
     yq: "4.40"
-    #kubectl: "1.33" # comment out to show the default version
+    #kubectl: "1.36" # comment out to show the default version
     #helm: "3.19" # comment out to show the default version
 tasks:
   - condition: ${RUN1}

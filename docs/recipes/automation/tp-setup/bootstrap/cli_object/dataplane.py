@@ -27,7 +27,15 @@ Handles all DataPlane-related operations:
 import inspect
 import json
 import os
+import subprocess
 import threading
+from api_object import ConsoleApiClient, RedactedApiError
+from api_object.dp_register import (
+    build_register_k8s_payload,
+    build_route_resources,
+    commands_to_script,
+    register_k8s_dataplane as register_k8s_dataplane_via_api,
+)
 from utils.color_logger import ColorLogger
 from utils.env import ENV
 from utils.helper import Helper
@@ -92,6 +100,33 @@ class TibcopDataPlane:
         data = Util.parse_json_result(result)
         return data is not None
 
+    def is_dataplane_absent(self, dp_name):
+        """
+        True only when the CP confirms there is no dataplane with this name.
+
+        Unlike `not is_dataplane_created()`, a failed lookup (expired token, network
+        error, unparsable output) is NOT read as "absent" - it returns False, so a
+        caller that deletes state on absence keeps it when the answer is unknown.
+        """
+        result = self.base.run_command(
+            f'{self.base.TIBCOP_CLI_PATH} tplatform:list-dataplanes --json', verbose=False)
+        if self.base.is_empty_warning(result):
+            return True
+        if self.base.is_cli_error(result) or not result:
+            ColorLogger.warning(f"Could not list dataplanes to confirm '{dp_name}' is gone")
+            return False
+        try:
+            data = json.loads(result)
+        except ValueError as e:
+            ColorLogger.warning(f"Could not parse the dataplane list: {e}")
+            return False
+        # An error body is also JSON; only a real list (or {"response": [...]}) is an answer.
+        dataplanes = data.get('response') if isinstance(data, dict) else data
+        if not isinstance(dataplanes, list):
+            ColorLogger.warning("The dataplane list response has no list of dataplanes")
+            return False
+        return all(dp.get('name') != dp_name for dp in dataplanes if isinstance(dp, dict))
+
     def wait_for_dataplane_green(self, dp_name, timeout=480, interval=10):
         """
         Wait until the dataplane status becomes 'green'.
@@ -147,6 +182,13 @@ class TibcopDataPlane:
         """
         if self.is_dataplane_created(dp_name):
             ColorLogger.success(f"Dataplane '{dp_name}' already exists. Skip registration.")
+            if ENV.TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER:
+                # Route resources are set AT registration; an existing Data Plane keeps whatever routing it was registered with
+                # (an earlier run of this recipe registers it WITH them, another one may not have).
+                ColorLogger.warning(
+                    f"Dataplane '{dp_name}' already exists, so TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER was not applied by this run: it "
+                    "keeps the routing it was registered with (check its INGRESS resource if unsure; an existing Data Plane is "
+                    "switched with PUT /cp/api/v1/data-planes/<id> and route-resources)")
             return ""
 
         ColorLogger.info(f"Dataplane '{dp_name}' does not exist. Starting registration...")
@@ -164,7 +206,88 @@ class TibcopDataPlane:
         )
 
         script_path = os.path.join(ENV.TP_AUTO_REPORT_PATH, f"{inspect.currentframe().f_code.co_name}.sh")
+        if ENV.TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER:
+            # PCP-26940: tibcop has no flag for route-resources, so the registration goes through the CP API.
+            return self._register_k8s_dataplane_with_route_resources(
+                dp_name, dp_namespace, dp_service_account_name, other_args, script_path)
         return self._run_dp_registration_script(command, script_path, dp_namespace)
+
+    def _register_k8s_dataplane_with_route_resources(self, dp_name, dp_namespace, dp_service_account_name,
+                                                     other_args, script_path):
+        """
+        Register a Kubernetes dataplane through the CP API so that the registration carries `route-resources`.
+
+        The CP stores them as the DP's system INGRESS resource instance: capabilities provisioned afterwards get
+        their private route from it, and the register commands the CP returns carry the matching
+        global.tibco.routeResources for dp-core-infrastructure. See api_object/dp_register.py.
+
+        Everything that goes wrong RAISES. A configuration error must not fall back to the built-in routing (that would
+        build a Data Plane whose capabilities render Ingresses the OpenShift router does not serve), and a failed
+        registration must not return None: the orchestrator treats None as "stop quietly", so the run would end green
+        with no Data Plane. The register script runs fail-fast and its failure is raised too. The messages carry the
+        redacted HTTP status only: the commands the CP returns hold credentials.
+
+        Returns:
+            Command output of the register script
+
+        Raises:
+            ValueError: the configuration cannot work (checked before anything is created)
+            RuntimeError: the CP API call failed, or its credentials are missing, or the register script failed
+        """
+        if other_args:
+            raise ValueError(
+                "extra tibcop arguments cannot be combined with TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER: "
+                "the API registration has no tibcop pass-through")
+        if not ENV.TP_AUTO_ENABLE_HYBRID_CONNECTIVITY:
+            raise ValueError(
+                "TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER needs hybrid connectivity (TP_AUTO_ENABLE_HYBRID_CONNECTIVITY=true): "
+                "without it the CP also needs the data plane's url-host, which this registration does not send")
+        route_resources = build_route_resources(
+            dp_name,
+            ENV.TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER,
+            ENV.TP_AUTO_DP_ROUTE_CONTROLLER_SERVICE_DNS,
+            ENV.TP_AUTO_DP_ROUTE_INGRESS_FQDN)
+        payload = build_register_k8s_payload(
+            dp_name, dp_namespace, dp_service_account_name, route_resources,
+            custom_certificate_secret_name="self-signed-cert" if ENV.TP_IS_CERT_SELF_SIGNED else "")
+
+        env = getattr(self.base, "CUSTOM_ENV", {}) or {}
+        cp_url = (env.get("TIBCOP_CLI_CPURL") or os.environ.get("TIBCOP_CLI_CPURL", "")).rstrip("/")
+        token = env.get("TIBCOP_CLI_OAUTH_TOKEN") or os.environ.get("TIBCOP_CLI_OAUTH_TOKEN") or Helper.get_auto_token()
+        if not (cp_url and token):
+            raise RuntimeError(
+                "TIBCOP_CLI_CPURL or the OAuth token is missing: cannot register the dataplane through the CP API")
+
+        ColorLogger.info(
+            f"Registering dataplane '{dp_name}' through the CP API with route-resources "
+            f"({route_resources['ingress']['ingress-controller']})")
+        # Both failures below are raised OUTSIDE their except block, so the original exception (an HTTP error, or the script's
+        # CalledProcessError with whatever it captured) is not kept as __context__ for anything that inspects exceptions.
+        api_error = None
+        try:
+            registered = register_k8s_dataplane_via_api(ConsoleApiClient(cp_url, token), payload)
+        except RedactedApiError as e:
+            api_error = e
+        if api_error is not None:
+            # The message is already redacted. A timeout or a 5xx is not an answer: the CP may have registered the Data Plane,
+            # and a re-run would then skip it, so say so.
+            raise RuntimeError(
+                f"Failed to register dataplane '{dp_name}' through the CP API: {api_error}"
+                + (". The CP may or may not have registered it: look for it in the Data Planes list before a retry."
+                   if api_error.is_uncertain else ""))
+        # The commands carry credentials (helm repo password, tibtunnel access key): they go to the script file only.
+        ColorLogger.success(f"Dataplane '{dp_name}' registered ({len(registered.commands)} register commands, not printed)")
+        script_content = self.base.format_command(commands_to_script(registered.commands))
+        script_exit_code = None
+        try:
+            return self._execute_registration_script(script_content, script_path, dp_namespace, fail_fast=True)
+        except subprocess.CalledProcessError as e:
+            script_exit_code = e.returncode
+        # The script's own stderr was printed by the runner. A re-run skips an existing Data Plane, so say what state it is in.
+        raise RuntimeError(
+            f"The register script of dataplane '{dp_name}' failed with exit code {script_exit_code}. The Data Plane IS "
+            f"registered in the CP but not installed in the cluster: fix the cause, then remove it (unregister it, and delete "
+            f"namespace '{dp_namespace}' if the unregistration leaves it behind) before a retry.")
 
     def register_control_tower_dataplane(self,
                                          dp_name,
@@ -299,7 +422,26 @@ class TibcopDataPlane:
             return None
 
         script_content = self.base.format_command(script_content)
+        return self._execute_registration_script(script_content, script_path, dp_namespace)
 
+    def _execute_registration_script(self, script_content, script_path, dp_namespace, fail_fast=False):
+        """
+        Save a generated DP registration script and run it (shared by the tibcop and the CP API registration).
+
+        When TP_IS_CERT_SELF_SIGNED is true, inserts a kubectl command to create the certificate secret before
+        the first helm upgrade command. The script holds credentials: it is written to a file and run, never printed.
+
+        Args:
+            script_content: The registration script, shebang included
+            script_path: Path to save the script
+            dp_namespace: Namespace for the dataplane
+            fail_fast: raise when the script exits non-zero (the CP API registration). The long-standing tibcop path
+                keeps its behaviour (the failure is printed and swallowed, and a Data Plane that never turns green
+                is caught by the wait that follows).
+
+        Returns:
+            Command output, or empty string on failure (when not fail_fast)
+        """
         if ENV.TP_IS_CERT_SELF_SIGNED:
             ColorLogger.info("Self-signed certificate detected, inserting cert secret creation...")
             # cert_path is the form handed to the native kubectl: on Windows (Git Bash) MSYS
@@ -317,6 +459,8 @@ class TibcopDataPlane:
         with open(script_path, "w") as f:
             f.write(script_content)
         with _REGISTRATION_LOCK:
+            if fail_fast:
+                return Helper.run_shell_file(script_path, raise_on_failure=True)
             return Helper.run_shell_file(script_path)
 
     def unregister_dataplane(self, dp_name, other_args=None):

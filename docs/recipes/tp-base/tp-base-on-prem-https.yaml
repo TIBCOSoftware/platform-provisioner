@@ -78,7 +78,7 @@ meta:
 
     # third party tools version
     TP_THIRD_PARTY_VERSION_INGRESS_NGINX: ${GUI_TP_THIRD_PARTY_VERSION_INGRESS_NGINX:-"4.12.2"} # release: https://github.com/kubernetes/ingress-nginx/releases
-    TP_THIRD_PARTY_VERSION_TRAEFIK: ${GUI_TP_THIRD_PARTY_VERSION_TRAEFIK:-"34.4.1"} # release: https://github.com/traefik/traefik-helm-chart/releases
+    TP_THIRD_PARTY_VERSION_TRAEFIK: ${GUI_TP_THIRD_PARTY_VERSION_TRAEFIK:-"41.6.0"} # release: https://github.com/traefik/traefik-helm-chart/releases
 
     # CNI
     TP_INSTALL_CALICO_CNI: ${GUI_TP_INSTALL_CALICO_CNI:-"false"}
@@ -122,7 +122,7 @@ helmCharts:
     createNamespace: true
 - condition: ${TP_INSTALL_METRICS_SERVER}
   name: metrics-server
-  version: "3.12.2" # release: https://github.com/kubernetes-sigs/metrics-server/blob/master/charts/metrics-server/Chart.yaml
+  version: "3.14.0" # release: https://github.com/kubernetes-sigs/metrics-server/blob/master/charts/metrics-server/Chart.yaml
   repo:
     helm:
       url: https://kubernetes-sigs.github.io/metrics-server/
@@ -210,7 +210,8 @@ helmCharts:
       hub: # for hub
         enabled: false
       service:  # for external-dns
-        type: ${TP_INGRESS_SERVICE_TYPE}
+        spec:
+          type: ${TP_INGRESS_SERVICE_TYPE}
       ingressClass:
         name: traefik
       ingressRoute: # for dashboard http://dashboard.localhost/dashboard/#/
@@ -407,7 +408,7 @@ helmCharts:
         enabled: true
         image:
           repository: ghcr.io/tibcosoftware/platform-provisioner/platform-provisioner
-          tag: 1.7.95-auto-on-prem-jammy
+          tag: 1.7.138-auto-on-prem-jammy
         ports:
           http:
             enabled: true

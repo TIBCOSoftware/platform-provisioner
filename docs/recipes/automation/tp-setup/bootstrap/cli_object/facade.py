@@ -37,6 +37,8 @@ from .bwce import TibcopBWCE
 from .flogo import TibcopFlogo
 from .bw5ce import TibcopBW5CE
 from .kubectl import TibcopKubectl
+from .springboot import SpringBootRestCapability
+from .activespaces import ActiveSpacesRestCapability
 from .orchestrator import TibcopOrchestrator
 
 
@@ -92,6 +94,12 @@ class TibcopCLI:
 
         # Kubectl
         self.kubectl = TibcopKubectl(self.base)
+
+        # Spring Boot over REST (tibcop has no SB support yet, PCP-25475). Builds its HTTP
+        # clients on first use, so this costs nothing when SB is not enabled.
+        self.springboot = SpringBootRestCapability()
+        # ActiveSpaces over REST, same reason (tibcop has no AS support yet, PCP-25476).
+        self.activespaces = ActiveSpacesRestCapability()
 
         # Orchestrator
         self.orchestrator = TibcopOrchestrator(self)

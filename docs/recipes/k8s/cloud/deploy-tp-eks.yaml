@@ -36,7 +36,7 @@ meta:
     TP_CONTAINER_REGISTRY_PASSWORD: ${GUI_TP_CONTAINER_REGISTRY_PASSWORD}
     # cluster
     TP_CLUSTER_NAME: ${GUI_TP_CLUSTER_NAME}
-    TP_CLUSTER_VERSION: ${GUI_TP_CLUSTER_VERSION:-1.31}
+    TP_CLUSTER_VERSION: ${GUI_TP_CLUSTER_VERSION:-1.37}
     TP_CLUSTER_REGION: ${AWS_REGION:-us-west-2}
     TP_CLUSTER_INSTANCE_TYPE: ${GUI_TP_CLUSTER_INSTANCE_TYPE:-"m5a.xlarge"}
     # domain
@@ -67,7 +67,7 @@ meta:
     TP_ES_RELEASE_NAME: "dp-config-es" # name of dp-config-es release name
     # elasticsearch
     TP_DEPLOY_ES: "true" # set to true to deploy elasticsearch
-    TP_CONFIG_ES_VERSION: "8.17.3" # version of elasticsearch
+    TP_CONFIG_ES_VERSION: "9.5.3" # version of elasticsearch
     TP_CONFIG_ES_KIBANA_COUNT: "0" # number of kibana instances
     TP_DEPLOY_KIBANA: "true" # set to true to deploy kibana
     # apm
@@ -82,11 +82,34 @@ meta:
     TP_SCRIPT_NAME_SH_EKS: create-eks.sh # the script that DP will run
     TP_SCRIPT_NAME_SH_EFS: create-efs.sh # the script that DP will run
     TP_INSTALL_POSTGRES: ${GUI_TP_INSTALL_POSTGRES:-true}
+    # DB setup env. PostgreSQL keeps its own install toggle above because it is still
+    # installed whatever engine the Control Plane uses.
+    TP_DB_ENGINE: ${GUI_TP_DB_ENGINE:-"postgres"} # postgres | oracle
+    # Oracle setup env. TP_INSTALL_ORACLE is derived from the engine selector because a
+    # helm-install condition is compared against the literal string true or false.
+    TP_INSTALL_ORACLE: $(if [[ "${TP_DB_ENGINE}" == "oracle" ]]; then echo true; else echo false; fi)
+    TP_ORACLE_PASSWORD: "${GUI_TP_ORACLE_PASSWORD:-oracle}"
+    TP_ORACLE_VERSION: ${GUI_TP_ORACLE_VERSION:-"19c"} # 19c | 23ai
+    # The image and the database names are ONE coherent set per version, and the CHART
+    # owns that set: database.version selects the registry, the repository, the tag and
+    # the image lineage together with the sid and pdb that image boots with. The image is
+    # deliberately NOT restated here. A second copy of a registry/repository/tag in this
+    # recipe is a second source of truth for the same fact, and the two compose into an
+    # image reference that renders cleanly and cannot be pulled. Only the names are
+    # repeated, and only as an assertion the chart re-checks against its own preset.
+    TP_ORACLE_SID: $(if [[ "${TP_ORACLE_VERSION}" == "19c" ]]; then echo "ORCLCDB"; else echo "FREE"; fi)
+    TP_ORACLE_PDB: $(if [[ "${TP_ORACLE_VERSION}" == "19c" ]]; then echo "ORCLPDB1"; else echo "FREEPDB1"; fi)
+    # The version presets live INSIDE this chart, so it has to be the one that carries
+    # them: an older on-premises-third-party takes database.version as an unknown key and
+    # drops it, leaving every sizing and health knob on the other version's value.
+    TP_ORACLE_CHART_VERSION: ${GUI_TP_ORACLE_CHART_VERSION:-"1.21.0-alpha.004-PCP-25899"}
     # Do not change, variables to configure nginx/kong related resources based on ingressclass passed
     TP_ENABLE_NGINX: $([[ "$TP_INGRESS_CLASS" == "nginx" ]] && echo "true" || echo "false")
     TP_ENABLE_TRAEFIK: $([[ "$TP_INGRESS_CLASS" == "traefik" ]] && echo "true" || echo "false")
     TP_ENABLE_NGINX_GATEWAY_FABRIC: $([[ "$TP_INGRESS_CLASS" == "nginx-gateway-fabric" ]] && echo "true" || echo "false")
     TP_ENABLE_HAPROXY: $([[ "$TP_INGRESS_CLASS" == "haproxy" ]] && echo "true" || echo "false")
+    TP_ENABLE_ALB: $([[ "$TP_INGRESS_CLASS" == "alb" ]] && echo "true" || echo "false")
+    TP_ACM_CERTIFICATE_ARN: ${GUI_TP_ACM_CERTIFICATE_ARN:-""}
     TP_ENABLE_INGRESS_CONTROLLER: $([[ "$TP_INGRESS_CLASS" == "nginx" || "$TP_INGRESS_CLASS" == "traefik" || "$TP_INGRESS_CLASS" == "haproxy" || "$TP_INGRESS_CLASS" == "nginx-gateway-fabric" ]] && echo "true" || echo "false")
     TP_ENABLE_ISTIO_GATEWAY: $([[ "$TP_INGRESS_CLASS" == "istio-gateway" ]] && echo "true" || echo "false")
     TP_ENABLE_TRAEFIK_GATEWAY: $([[ "$TP_INGRESS_CLASS" == "traefik-gateway" ]] && echo "true" || echo "false")
@@ -95,8 +118,10 @@ meta:
     TP_NETSCALER_ENTITY_PREFIX: ${GUI_TP_NETSCALER_ENTITY_PREFIX:-"gwy"}
     TP_NETSCALER_GATEWAY_CONTROLLER_NAME: ${GUI_TP_NETSCALER_GATEWAY_CONTROLLER_NAME:-"citrix.com/nscpxgw-controller"}
     # computed: ingress vs gateway API routing
-    TP_ENABLE_INGRESS: $([[ "$TP_INGRESS_CLASS" == "nginx" || "$TP_INGRESS_CLASS" == "traefik" || "$TP_INGRESS_CLASS" == "haproxy" ]] && echo "true" || echo "false")
+    # ALB uses standard Ingress resources (not HTTPRoute); path stripping is not supported by ALB
+    TP_ENABLE_INGRESS: $([[ "$TP_INGRESS_CLASS" == "nginx" || "$TP_INGRESS_CLASS" == "traefik" || "$TP_INGRESS_CLASS" == "haproxy" || "$TP_INGRESS_CLASS" == "alb" ]] && echo "true" || echo "false")
     TP_ENABLE_HTTP_ROUTE: $([[ "$TP_INGRESS_CLASS" == "nginx-gateway-fabric" || "$TP_INGRESS_CLASS" == "istio-gateway" || "$TP_INGRESS_CLASS" == "traefik-gateway" || "$TP_INGRESS_CLASS" == "netscaler-gateway" ]] && echo "true" || echo "false")
+    TP_EXTERNAL_DNS_SOURCES: $([[ "$TP_INGRESS_CLASS" == "nginx-gateway-fabric" || "$TP_INGRESS_CLASS" == "istio-gateway" || "$TP_INGRESS_CLASS" == "traefik-gateway" || "$TP_INGRESS_CLASS" == "netscaler-cpx-gateway" ]] && echo "[ingress,service,gateway-httproute]" || echo "[ingress,service]")
     TP_ENABLE_SECONDARY_KONG: $([[ "$TP_SECONDARY_INGRESS_CLASS" == "kong" ]] && echo "true" || echo "false")
     TP_DEPLOY_SECONDARY_INGRESS: $([[ "$TP_ENABLE_SECONDARY_KONG" == "true" ]] && echo "true" || echo "false")
     TP_HTTP_INGRESS_BACKEND_SERVICE: ${TP_INGRESS_RELEASE_NAME}-$( ( [[  "$TP_INGRESS_CLASS" == "nginx" ]] && echo "ingress-nginx-controller" ) || ( [[ "$TP_INGRESS_CLASS" == "kong" ]] && echo "kong-proxy" ) )
@@ -105,10 +130,93 @@ meta:
     TP_INSTALL_METRICS_SERVER: ${GUI_TP_INSTALL_METRICS_SERVER:-true} # instLL metrics-server using helm chart, set to true
     TP_ADDON_METRICS_SERVER_ENABLE: $([[ "$TP_INSTALL_METRICS_SERVER" == "true" ]] && echo "false" || echo "true") # to install metrics-server using add-on, set to true
     TP_INSTALL_O11Y: ${GUI_TP_INSTALL_O11Y:-false}
-    TP_SKIP_GENERATE_CLUSTER_ISSUER: false
+    # ALB uses ACM for TLS termination at the load balancer — cert-manager ClusterIssuer and Certificate not needed
+    TP_SKIP_GENERATE_CLUSTER_ISSUER: $([[ "$TP_INGRESS_CLASS" == "alb" ]] && echo "true" || echo "false")
   tools:
     yq: "4.40"
 preTasks:
+- name: validate-db-engine
+  script:
+    ignoreErrors: false
+    fileName: script.sh
+    content: |
+      case "${TP_DB_ENGINE}" in
+        postgres)
+          echo "DB engine: ${TP_DB_ENGINE}"
+          ;;
+        oracle)
+          echo "DB engine: ${TP_DB_ENGINE}"
+          # Prove the chart actually DECLARES the oracledb dependency, not merely that
+          # it resolves: the public repo publishes on-premises-third-party without that
+          # subchart, so an exit-code-only check passes and the Oracle pod never appears.
+          if ! helm show chart on-premises-third-party --repo "${TP_CHART_REPO}" --version "${TP_ORACLE_CHART_VERSION}" --username "${TP_CHART_REPO_USER_NAME}" --password "${TP_CHART_REPO_TOKEN}" 2> /dev/null | grep -q oracledb; then
+            echo "ERROR: DB engine is oracle, but on-premises-third-party version"
+            echo "       ${TP_ORACLE_CHART_VERSION} in ${TP_CHART_REPO}"
+            echo "       could not be resolved, or does not declare the oracledb subchart."
+            echo "       The public chart repository publishes this chart WITHOUT that"
+            echo "       subchart, so selecting oracle there installs no Oracle DB at all."
+            echo "       The private repo does have it. Set TP Chart repository to"
+            echo "       https://csgprdusw2reposaas.jfrog.io/artifactory/api/helm/tibco-platform-helm-dev-github"
+            echo "       with a token, or use the postgres engine."
+            exit 1
+          fi
+          # The sid and the pdb belong to the version's image. They are derived from
+          # TP_ORACLE_VERSION, so a mismatch here means the derivation was edited apart;
+          # refuse rather than start a database the Control Plane cannot connect to.
+          case "${TP_ORACLE_VERSION}" in
+            19c)
+              _tp_oracle_expected="ORCLCDB ORCLPDB1"
+              ;;
+            23ai)
+              _tp_oracle_expected="FREE FREEPDB1"
+              ;;
+            *)
+              echo "ERROR: Oracle version must be 19c or 23ai, got: ${TP_ORACLE_VERSION}"
+              exit 1
+              ;;
+          esac
+          if [[ "${TP_ORACLE_SID} ${TP_ORACLE_PDB}" != "${_tp_oracle_expected}" ]]; then
+            echo "ERROR: Oracle version ${TP_ORACLE_VERSION} expects sid/pdb"
+            echo "       ${_tp_oracle_expected}, got"
+            echo "       ${TP_ORACLE_SID} ${TP_ORACLE_PDB}."
+            echo "       A database that boots under different names than the Control Plane"
+            echo "       connects to looks healthy and still fails every connection."
+            exit 1
+          fi
+          # Resolving the chart is not enough. Nothing about the image can be sent from
+          # here at all: the whole preset -- registry, repository, tag, lineage, health
+          # command, first-boot budget, supplementary group, memory/shm/disk -- exists only
+          # inside the chart, and a chart that predates the preset takes database.version as
+          # an unknown key and DROPS it silently. The result is an empty image reference
+          # against the other version's probe and sizes. So refuse a chart that does not
+          # know this version.
+          # Probe the SELECTOR, not the preset table. `helm show values` returns the parent
+          # chart's values only, and the preset table lives in the oracledb subchart so that
+          # one copy cannot silently shadow another -- so the table is not visible here, but
+          # the selector is. That is enough: a chart predating the preset mechanism has no
+          # database.version key at all, which is exactly the case this refuses. A version
+          # outside the supported set cannot reach the chart through this path anyway
+          # (adjust-recipe.sh, the headless installer and the case above all constrain it),
+          # and the chart itself rejects an unknown version at render time.
+          if ! helm show values on-premises-third-party --repo "${TP_CHART_REPO}" --version "${TP_ORACLE_CHART_VERSION}" --username "${TP_CHART_REPO_USER_NAME}" --password "${TP_CHART_REPO_TOKEN}" 2> /dev/null | yq e '.oracledb.database // {} | has("version")' - | grep -qx true; then
+            echo "ERROR: on-premises-third-party version"
+            echo "       ${TP_ORACLE_CHART_VERSION} in ${TP_CHART_REPO}"
+            echo "       does not understand the Oracle version selector."
+            echo "       The image, the health command, the first-boot budget and the"
+            echo "       memory, shm and disk sizes all come from the version preset, so a"
+            echo "       chart that drops database.version has nothing to start and never"
+            echo "       becomes ready."
+            echo "       Set TP Oracle chart version to a chart that has the selector."
+            exit 1
+          fi
+          echo "Oracle version: ${TP_ORACLE_VERSION} (sid ${TP_ORACLE_SID}, pdb ${TP_ORACLE_PDB}; image from the chart preset)"
+          echo "  Select the SAME Oracle version in the Control Plane pipeline."
+          ;;
+        *)
+          echo "ERROR: DB engine must be postgres or oracle, got: ${TP_DB_ENGINE}"
+          exit 1
+          ;;
+      esac
 - condition: ${TP_INSTALL_K8S}
   repo:
     git:
@@ -196,12 +304,8 @@ helmCharts:
       extraArgs:
         # only register DNS for these ingress classes
         - --ingress-class=${TP_INGRESS_CLASS}
-        - --gateway-namespace=${TP_INGRESS_NAMESPACE}
       gatewayNamespace: ${TP_INGRESS_NAMESPACE}
-      sources:
-      - ingress
-      - service
-      - gateway-httproute
+      sources: ${TP_EXTERNAL_DNS_SOURCES}
   cluster:
     names:
       - ${TP_CLUSTER_NAME}
@@ -236,7 +340,7 @@ helmCharts:
     labels: "layer=0"
 - name: metrics-server
   condition: ${TP_INSTALL_METRICS_SERVER}
-  version: "3.12.2" # release: https://github.com/kubernetes-sigs/metrics-server/blob/master/charts/metrics-server/Chart.yaml
+  version: "3.14.0" # release: https://github.com/kubernetes-sigs/metrics-server/blob/master/charts/metrics-server/Chart.yaml
   repo:
     helm:
       url: https://kubernetes-sigs.github.io/metrics-server/
@@ -277,6 +381,7 @@ helmCharts:
           serviceName: ${TP_HTTP_INGRESS_BACKEND_SERVICE}
         annotations:
           alb.ingress.kubernetes.io/group.name: "${TP_DOMAIN}"
+          alb.ingress.kubernetes.io/ssl-policy: "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"
           external-dns.kubernetes.io/hostname: "*.${TP_DOMAIN}"
           # this will be used for external-dns annotation filter
           kubernetes.io/ingress.class: alb
@@ -289,6 +394,7 @@ helmCharts:
             annotations:
               service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip # by default it is instance which will route traffic to instance nodePort
               service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing # used for aws-load-balancer-controller to create public NLB
+              service.beta.kubernetes.io/aws-load-balancer-ssl-negotiation-policy: "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"
               external-dns.kubernetes.io/hostname: "*.${TP_DOMAIN}"
             enableHttp: false # disable http 80 port on service and NLB
           config:
@@ -298,11 +404,13 @@ helmCharts:
       traefik:
         enabled: ${TP_ENABLE_TRAEFIK}
         service:
-          type: LoadBalancer # use NLB for traefik, set to ClusterIP when using ALB
-          loadBalancerClass: service.k8s.aws/nlb # 
+          spec:
+            type: LoadBalancer # use NLB for traefik, set to ClusterIP when using ALB
+            loadBalancerClass: service.k8s.aws/nlb # traefik chart 41: type/loadBalancerClass moved under service.spec
           annotations:
             service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip # by default it is instance which will route traffic to instance nodePort
             service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing # used for aws-load-balancer-controller to create public NLB
+            service.beta.kubernetes.io/aws-load-balancer-ssl-negotiation-policy: "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"
             external-dns.kubernetes.io/hostname: "*.${TP_DOMAIN}"
         ingressRoute: # for dashboard
           dashboard:
@@ -333,6 +441,7 @@ helmCharts:
             annotations:
               service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
               service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+              service.beta.kubernetes.io/aws-load-balancer-ssl-negotiation-policy: "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"
               external-dns.kubernetes.io/hostname: "*.${TP_DOMAIN}"
           config:
             # This replaces the 'haproxy.org/frontend-config-snippet' annotation
@@ -486,6 +595,7 @@ helmCharts:
             annotations:
               service.beta.kubernetes.io/aws-load-balancer-scheme: "internet-facing"
               service.beta.kubernetes.io/aws-load-balancer-type: "external"
+              service.beta.kubernetes.io/aws-load-balancer-ssl-negotiation-policy: "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"
               service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: "ip"
               external-dns.kubernetes.io/hostname: "*.${TP_DOMAIN}"
           listeners:
@@ -599,6 +709,7 @@ helmCharts:
             annotations:
               service.beta.kubernetes.io/aws-load-balancer-scheme: "internet-facing"
               service.beta.kubernetes.io/aws-load-balancer-type: "external"
+              service.beta.kubernetes.io/aws-load-balancer-ssl-negotiation-policy: "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"
               service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: "ip"
               external-dns.kubernetes.io/hostname: "*.${TP_DOMAIN}"
           listeners:
@@ -712,11 +823,13 @@ helmCharts:
             defaultCertificate:
               secretName: tp-certificate-main-ingress
         service:
-          type: LoadBalancer # use NLB for traefik, set to ClusterIP when using ALB
-          loadBalancerClass: service.k8s.aws/nlb # used for aws-load-balancer-controller to create NLB
+          spec:
+            type: LoadBalancer # use NLB for traefik, set to ClusterIP when using ALB
+            loadBalancerClass: service.k8s.aws/nlb # used for aws-load-balancer-controller to create NLB
           annotations:
             service.beta.kubernetes.io/aws-load-balancer-type: "external"
             service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: "ip"
+            service.beta.kubernetes.io/aws-load-balancer-ssl-negotiation-policy: "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"
             service.beta.kubernetes.io/aws-load-balancer-scheme: "internet-facing"
             external-dns.kubernetes.io/hostname: "*.${TP_DOMAIN}"
   cluster:
@@ -765,7 +878,12 @@ helmCharts:
       base64Encoded: false
       skip: false
       content: |
-        # Create Gateway object for nginx-gateway-fabric
+        # Traefik chart 41 no longer bundles the Gateway API CRDs (chart 39 did), so install them explicitly
+        # for the kubernetesGateway provider. v1.6.2 matches the gateway-api pin in traefik v3.7.13.
+        kubectl get crd gateways.gateway.networking.k8s.io &> /dev/null || \
+          { kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.2/standard-install.yaml; }
+
+        # Create Gateway object for traefik
         kubectl apply -f - <<EOF
         apiVersion: gateway.networking.k8s.io/v1
         kind: Gateway
@@ -837,6 +955,7 @@ helmCharts:
           annotations:
             service.beta.kubernetes.io/aws-load-balancer-type: "external"
             service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: "ip"
+            service.beta.kubernetes.io/aws-load-balancer-ssl-negotiation-policy: "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"
             service.beta.kubernetes.io/aws-load-balancer-scheme: "internet-facing"
             external-dns.kubernetes.io/hostname: "*.${TP_DOMAIN}"
           spec:
@@ -870,8 +989,9 @@ helmCharts:
         kubectl label namespace ${TP_INGRESS_NAMESPACE} networking.platform.tibco.com/non-cp-ns=enable
         
         # Install Gateway API CRDs for HTTPRoute support (only if not already present)
+        # v1.6.2 matches the gateway-api pin in traefik v3.7.13 (chart 41.6.0)
         kubectl get crd gateways.gateway.networking.k8s.io &> /dev/null || \
-          { kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.4.1/standard-install.yaml; }
+          { kubectl apply --server-side -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.2/standard-install.yaml; }
 
         # create a certificate for the main ingress
         kubectl apply -f - << EOF
@@ -931,6 +1051,70 @@ helmCharts:
         # Wait for Gateway to be programmed
         kubectl wait --timeout=5m -n ${TP_INGRESS_NAMESPACE} gateway/netscalercpx-gateway --for=condition=Programmed
         # NOTE: Manual step required - Deploy priority fix CronJob to handle wildcard vs exact hostname routing when using CP/DP in same cluster with same domain
+# ALB (AWS Load Balancer Controller) ingress setup
+# AWS Load Balancer Controller is always installed (see aws-load-balancer-controller section above).
+# This section only creates the ingress-system namespace with required labels.
+# TLS is terminated at the ALB using the ACM certificate provided via GUI_TP_ACM_CERTIFICATE_ARN.
+# No in-cluster ingress controller is installed — each CP/DP chart creates its own ALB Ingress.
+- name: dp-config-aws
+  condition: ${TP_ENABLE_ALB}
+  version: "${TP_CHART_VERSION_DP_CONFIG_AWS}"
+  repo:
+    helm:
+      url: ${TP_CHART_REPO}
+      username: "${TP_CHART_REPO_USER_NAME}"
+      password: "${TP_CHART_REPO_TOKEN}"
+  values:
+    keepPrevious: true
+    content: |
+      httpIngress:
+        enabled: false
+      ingress-nginx:
+        enabled: false
+      traefik:
+        enabled: false
+      haproxy:
+        enabled: false
+      kong:
+        enabled: false
+  cluster:
+    names:
+      - ${TP_CLUSTER_NAME}
+  releaseName: ${TP_INGRESS_RELEASE_NAME}
+  namespace: ${TP_INGRESS_NAMESPACE}
+  flags:
+    wait: true
+    timeout: 1h
+    createNamespace: true
+    labels: "layer=1"
+  hooks:
+    preDeploy:
+      ignoreErrors: false
+      base64Encoded: false
+      skip: false
+      content: |
+        # Validate ACM Certificate ARN is provided — required for ALB TLS termination
+        if [ -z "${TP_ACM_CERTIFICATE_ARN}" ]; then
+          echo "ERROR: GUI_TP_ACM_CERTIFICATE_ARN is required when using ALB as the ingress class."
+          echo "Provide the ARN of a wildcard ACM certificate covering *.${TP_DOMAIN} in region ${TP_CLUSTER_REGION}."
+          exit 1
+        fi
+        # create a namespace for the ingress system with required networking labels
+        kubectl apply -f - <<EOF
+        apiVersion: v1
+        kind: Namespace
+        metadata:
+          name: ${TP_INGRESS_NAMESPACE}
+          labels:
+            networking.platform.tibco.com/non-cp-ns: enable
+        EOF
+        echo "ALB ingress setup complete. AWS Load Balancer Controller handles Ingress resources with ingressClassName: alb."
+        echo "CP and DP charts must include the following annotations on their Ingress resources:"
+        echo "  alb.ingress.kubernetes.io/scheme: internet-facing"
+        echo "  alb.ingress.kubernetes.io/target-type: ip"
+        echo "  alb.ingress.kubernetes.io/certificate-arn: ${TP_ACM_CERTIFICATE_ARN}"
+        echo "  alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"
+        echo "  external-dns.kubernetes.io/hostname: <hostname>.${TP_DOMAIN}"
 - name: dp-config-aws
   version: "${TP_CHART_VERSION_DP_CONFIG_AWS}"
   condition: ${TP_DEPLOY_SECONDARY_INGRESS}
@@ -961,6 +1145,7 @@ helmCharts:
           annotations:
             service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip # by default it is instance which will route traffic to instance nodePort
             service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing # used for aws-load-balancer-controller to create public NLB
+            service.beta.kubernetes.io/aws-load-balancer-ssl-negotiation-policy: "ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09"
             external-dns.kubernetes.io/hostname: "*.${TP_SECONDARY_DOMAIN}"
           tls:
             enabled: true
@@ -1087,8 +1272,73 @@ helmCharts:
     createNamespace: true
     timeout: 1h
     labels: "layer=2"
+# Oracle DB: same on-premises-third-party chart, a separate release driven by the DB
+# engine selector. PostgreSQL keeps its own install toggle because the other services on
+# this cluster still need it whatever engine the Control Plane uses.
+- name: on-premises-third-party
+  version: ${TP_ORACLE_CHART_VERSION}
+  namespace: tibco-ext
+  releaseName: oracle
+  condition: ${TP_INSTALL_ORACLE}
+  repo:
+    helm:
+      url: ${TP_CHART_REPO}
+      username: "${TP_CHART_REPO_USER_NAME}"
+      password: "${TP_CHART_REPO_TOKEN}"
+  cluster:
+    names:
+      - ${TP_CLUSTER_NAME}
+  values:
+    keepPrevious: true
+    content: |
+      global:
+        tibco:
+          containerRegistry:
+            # The registry a version's image lives in is part of its preset. A preset that
+            # names its own registry is pinned to it (the 19c image is licensed so that it
+            # cannot be mirrored, so it stays on docker.io); a preset that leaves the
+            # registry empty is mirrored and follows this url like every other image in
+            # the umbrella. So this has to be the real registry, not "".
+            url: "${TP_CONTAINER_REGISTRY_URL}"
+            username: "${TP_CONTAINER_REGISTRY_USER}"
+            password: "${TP_CONTAINER_REGISTRY_PASSWORD}"
+            repository: "${TP_CONTAINER_REGISTRY_REPOSITORY}"
+        # EBS, not an on-prem class: the same key the postgresql release above reads, so
+        # the two cannot drift apart.
+        storageClass: ${TP_STORAGE_CLASS}
+      postgresql:
+        enabled: false
+      redis:
+        enabled: false
+      oracledb:
+        enabled: true
+        database:
+          # ONE knob. version selects the whole coherent preset: the image registry,
+          # repository, tag and lineage, plus the health command the image actually ships,
+          # the first-boot budget, the supplementary group and the memory/shm/disk sizes.
+          # None of that can be set from here, which is why the pin above has to be a
+          # chart that knows this version. The memory limit and the caps dbca creates the
+          # database with are sized together in the preset, so do not override resources
+          # here: that moves the limit without moving the caps that have to fit inside it.
+          version: ${TP_ORACLE_VERSION}
+          # Restated only as an assertion: the chart compares these against the preset and
+          # fails the render if they name a different version's database. They are never a
+          # second source of truth for a value the preset does not already carry.
+          sid: ${TP_ORACLE_SID}
+          pdb: ${TP_ORACLE_PDB}
+        auth:
+          password: '${TP_ORACLE_PASSWORD}'
+  flags:
+    createNamespace: true
+    # Longer than every other release here, deliberately. First boot of the 19c image runs
+    # dbca to create a whole CDB+PDB, and the chart budgets the startup probe 3600s for it.
+    # helm's clock starts at `helm upgrade --install`, BEFORE the ~2.9GB pull and the
+    # scheduling, so a 1h helm timeout is strictly tighter than the budget the chart
+    # considers acceptable and aborts a database that is still legitimately initialising.
+    timeout: 2h
+    labels: "layer=2"
 - name: eck-operator
-  version: 2.16.1 # release: https://artifacthub.io/packages/helm/elastic/eck-operator
+  version: 3.5.0 # release: https://artifacthub.io/packages/helm/elastic/eck-operator
   condition: ${TP_INSTALL_O11Y}
   repo:
     helm:
@@ -1171,7 +1421,7 @@ helmCharts:
     createNamespace: true
     labels: "layer=2"
 - name: kube-prometheus-stack
-  version: "69.3.3" # release: https://artifacthub.io/packages/helm/prometheus-community/kube-prometheus-stack
+  version: "91.8.2" # release: https://artifacthub.io/packages/helm/prometheus-community/kube-prometheus-stack
   condition: ${TP_INSTALL_O11Y}
   repo:
     helm:
@@ -1179,9 +1429,13 @@ helmCharts:
   values:
     keepPrevious: true
     content: |
+      crds:
+        upgradeJob:
+          enabled: true
       grafana:
-        plugins:
-          - grafana-piechart-panel
+        # grafana-piechart-panel is an Angular plugin and does not load on
+        # Grafana 13 (bundled from chart 84+).
+        plugins: []
         ingress:
           enabled: ${TP_ENABLE_INGRESS}
           ingressClassName: ${TP_INGRESS_CLASS}
@@ -1190,6 +1444,10 @@ helmCharts:
         adminPassword: ${TP_GRAFANA_ADMIN_PASSWORD}
       prometheus:
         prometheusSpec:
+          # pin the Prometheus server to the 3.13 LTS line; chart 91.8.2 defaults
+          # to the non-LTS v3.14.0. Operator v0.94.1 supports 3.13.x.
+          image:
+            tag: v3.13.4-distroless
           enableRemoteWriteReceiver: true
           remoteWriteDashboards: true
           additionalScrapeConfigs:

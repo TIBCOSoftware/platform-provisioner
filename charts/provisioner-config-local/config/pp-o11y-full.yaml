@@ -73,6 +73,15 @@ groups:
       * OpenShift: `crc-csi-hostpath-provisioner` (Don't support ReadWriteMany)
       * NFS server provisioner: `nfs` (support ReadWriteMany)
     ---
+- title: "Quickwit (CP audit store)"
+  index: 9
+  description: |
+    ## Quickwit as the Control Plane audit-history store (instead of Elasticsearch).
+    * `quickwit` installs the single-node `cp-config-quickwit` chart. Select the same value in the CP pipeline.
+    * The CP reaches it at `http://quickwit.<namespace>.svc.cluster.local:7280`.
+    * Switching back to `elasticsearch` does not uninstall it: `helm uninstall cp-config-quickwit -n <namespace>`
+      (the `quickwit-data` PVC is kept; deleting it deletes the audit history).
+    ---
 - title: "Flow control"
   index: 10
   description: |
@@ -240,6 +249,50 @@ options:
   required: true
   description: |
     hostpath for docker desktop, standard for minikube and kind, microk8s-hostpath for microk8s
+
+# groupIndex: 9 Quickwit (CP audit store)
+- name: "CP audit store"
+  groupIndex: 9
+  type: string
+  labels:
+    - "elasticsearch"
+    - "quickwit"
+  values:
+    - "elasticsearch"
+    - "quickwit"
+  guiType: radio
+  reference: "meta.guiEnv.GUI_CP_AUDIT_STORE"
+  description: |
+    Where the Control Plane keeps its audit history. `elasticsearch` (default) changes nothing.
+    `quickwit` installs cp-config-quickwit; select `quickwit` in the CP pipeline as well.
+- name: "CP instance ID"
+  groupIndex: 9
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_CP_INSTANCE_ID"
+  description: |
+    The Quickwit NetworkPolicy admits only this Control Plane's namespaces. Must match the CP pipeline:
+    with another ID there, the CP pipeline stops before installing (its preDeploy compares the two).
+- name: "Quickwit namespace"
+  groupIndex: 9
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_TP_QUICKWIT_NAMESPACE"
+- name: "cp-config-quickwit chart version"
+  groupIndex: 9
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_TP_CONFIG_QUICKWIT_CHART_VERSION"
+  description: |
+    Helm version constraint. The default `^1.23.0-0` includes the 1.23.0-alpha pre-releases.
+    Do not use `>`: the pipeline evaluates the value in a shell, where `>` is a redirect.
+- name: "Quickwit storage size"
+  groupIndex: 9
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_TP_QUICKWIT_STORAGE_SIZE"
+  description: |
+    Size of the `quickwit-data` PVC, which holds the audit history (index splits and the file metastore).
 
 # groupIndex: 10 flow control
 - name: "Deploy ECK stack"

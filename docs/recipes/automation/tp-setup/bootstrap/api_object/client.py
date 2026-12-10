@@ -63,6 +63,17 @@ class ConsoleApiClient:
     def delete(self, path):
         return self._request("DELETE", path)
 
+    def post_multipart(self, path, files, params=None, timeout=None):
+        """POST a multipart/form-data body (`files` in the requests `files=` format).
+
+        The session pins `Content-Type: application/json`, which would make requests send
+        the multipart body under a JSON header with no boundary. A None value drops the
+        session header for this one request (requests removes None-valued keys when it
+        merges headers), so requests writes its own `multipart/form-data; boundary=...`.
+        """
+        return self._request("POST", path, timeout=timeout, params=params, files=files,
+                             headers={"Content-Type": None})
+
     @staticmethod
     def register_oauth_client(sub_url, iat, client_name, scope="TSC", verify=False, timeout=30):
         """POST {sub_url}/idm/v1/oauth2/clients (TIBCO private, form-urlencoded).
@@ -104,6 +115,56 @@ class ConsoleApiClient:
         if r.status_code >= 400:
             raise ConsoleApiError("POST", url, r.status_code, r.text)
         return r.json()["access_token"]
+
+    # ----- OAuth access tokens (CP Settings -> OAuth Access Token) -----
+    #
+    # The same /cp/v1 endpoints the Settings page calls (tp-cp-web-server
+    # cp/web-ui/.../idm.service.ts and ws.service.ts, proxied to IdM by
+    # cp/web-server/routes/idm.js). They accept a client_credentials Bearer token of the
+    # subscription user (PCP-28572, verified on a CP 1.23 box) and generate a token of that
+    # user with the requested lifetime, unlike client_credentials tokens (IdM default 8 h).
+
+    # Seconds per unit, as the Settings page computes maximum_validity
+    # (oauth-token.component.ts: a month is 365/12 days).
+    OAUTH_TOKEN_UNIT_SECONDS = {"Minutes": 60, "Hours": 3600, "Days": 86400, "Months": 2628000}
+    # The Settings page caps a token at 365 days.
+    OAUTH_TOKEN_MAX_VALIDITY_SECONDS = 365 * 86400
+
+    _FORM = {"Content-Type": "application/x-www-form-urlencoded"}
+
+    @classmethod
+    def oauth_token_validity_seconds(cls, duration, unit):
+        """Return maximum_validity in seconds for `duration` `unit` (e.g. 12, "Months").
+
+        Raises ValueError for an unknown unit, a non-positive duration or a lifetime above
+        the Settings page's 365-day cap, instead of letting IdM pick something else.
+        """
+        if unit not in cls.OAUTH_TOKEN_UNIT_SECONDS:
+            raise ValueError(f"Unknown OAuth token duration unit '{unit}', "
+                             f"expected one of {sorted(cls.OAUTH_TOKEN_UNIT_SECONDS)}")
+        seconds = int(duration) * cls.OAUTH_TOKEN_UNIT_SECONDS[unit]
+        if seconds <= 0 or seconds > cls.OAUTH_TOKEN_MAX_VALIDITY_SECONDS:
+            raise ValueError(f"OAuth token duration {duration} {unit} is outside 1 s .. 365 days")
+        return seconds
+
+    def list_oauth_tokens(self):
+        """GET /cp/v1/oauth2/tokens: the user's tokens (dicts with name, expirationTime, ...)."""
+        return self.get("/cp/v1/oauth2/tokens") or []
+
+    def revoke_oauth_token(self, name):
+        """POST /cp/v1/oauth2/tokens/revoke (form name=<name>), as the Settings page does."""
+        return self._request("POST", "/cp/v1/oauth2/tokens/revoke", data={"name": name}, headers=self._FORM)
+
+    def generate_oauth_token(self, name, maximum_validity, scope="TSC"):
+        """POST /cp/v1/oauth2/tokens/generate and return the new access_token."""
+        body = self._request("POST", "/cp/v1/oauth2/tokens/generate",
+                             data={"name": name, "scope": scope, "maximum_validity": str(maximum_validity)},
+                             headers=self._FORM)
+        token = body.get("access_token") if isinstance(body, dict) else None
+        if not token:
+            keys = list(body.keys()) if isinstance(body, dict) else type(body).__name__
+            raise RuntimeError(f"/cp/v1/oauth2/tokens/generate returned no access_token: {keys}")
+        return token
 
     def whoami_subscription_id(self):
         """Return the subscription id (`gsbc`) used as `scopeId` for O11Y POSTs."""

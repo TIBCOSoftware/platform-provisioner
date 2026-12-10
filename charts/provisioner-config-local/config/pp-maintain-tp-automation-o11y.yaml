@@ -196,13 +196,15 @@ options:
   reference: "meta.guiEnv.GUI_TP_AUTO_ENABLE_BWCE"
   description: |
     Set to true to deploy BWCE
-- name: "Deploy MCP Hub"
+- name: "Deploy MCP Gateway"
   groupIndex: 6
   type: boolean
   guiType: checkbox
   reference: "meta.guiEnv.GUI_TP_AI_ENABLE_MCP_HUB"
   description: |
-    Set to true to deploy MCP Hub (MCP Gateway + CP MCP Server + push to gateway)
+    Set to true to deploy the MCP Gateway on the Data Plane (MCP Gateway + CP MCP Server + push to gateway).
+    Requires tibco-cp-mcp-hub to be installed on the Control Plane. The on-prem install pipelines set
+    this from "Install tibco-cp-mcp-hub" when they also create the Data Plane.
 - name: "Deploy Infra MCP Server"
   groupIndex: 6
   type: boolean

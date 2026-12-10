@@ -1015,11 +1015,14 @@ class TestCommandFailureIsNotSwallowed:
         po = _make_po()
         po.k8s_run_dataplane_command = MagicMock()
         po._dataplane_name_locator = MagicMock(return_value=_present(po.loc(".dp")))
+        po._dataplane_card = MagicMock(return_value=_present(po.loc("data-plane-card")))
         po.goto_left_navbar_dataplane = MagicMock()
+        # The card stays in this fake list, so stub the post-confirm wait (PCP-28817): this test
+        # pins only the command call site.
+        po._wait_dataplane_deleted = MagicMock(return_value=True)
 
         with patch("page_object.po_dataplane.Util.refresh_until_success", return_value=True), \
              patch("page_object.po_dataplane.Util.check_dom_visibility", return_value=True), \
-             patch("page_object.po_dataplane.Util.wait_for_success_message", return_value=False), \
              patch("page_object.po_dataplane.ReportYaml.remove_dataplane"), \
              patch("page_object.po_dataplane.ENV"):
             po.page.evaluate = MagicMock()
@@ -1056,6 +1059,7 @@ class TestCommandFailureIsNotSwallowed:
              patch("page_object.po_dataplane.Util.check_dom_visibility", return_value=True), \
              patch("page_object.po_dataplane.ENV") as env:
             env.TP_AUTO_MAX_DATA_PLANE = 10
+            env.TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER = ""  # no route resources asked for (a mock's attribute is truthy)
             env.TP_AUTO_K8S_DP_NAMESPACE = "k8s-auto-dp1ns"
             env.TP_AUTO_K8S_DP_SERVICE_ACCOUNT = "k8s-auto-dp1-sa"
             env.TP_AUTO_REACHABLE_DP_URL = "https://dp.example.com"
@@ -1225,6 +1229,7 @@ class TestCreateDataPlaneRouting:
              patch("page_object.po_dataplane.Util.check_dom_visibility", return_value=True), \
              patch("page_object.po_dataplane.ENV") as env:
             env.TP_AUTO_MAX_DATA_PLANE = 10
+            env.TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER = ""  # no route resources asked for (a mock's attribute is truthy)
             po.k8s_create_dataplane(DP)
 
         po.k8s_create_dataplane_fresco.assert_called_once_with(DP)
@@ -1244,6 +1249,7 @@ class TestCreateDataPlaneRouting:
              patch("page_object.po_dataplane.Util.check_dom_visibility", return_value=True), \
              patch("page_object.po_dataplane.ENV") as env:
             env.TP_AUTO_MAX_DATA_PLANE = 10
+            env.TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER = ""  # no route resources asked for (a mock's attribute is truthy)
             env.TP_AUTO_K8S_DP_NAMESPACE = "k8s-auto-dp1ns"
             env.TP_AUTO_K8S_DP_SERVICE_ACCOUNT = "k8s-auto-dp1-sa"
             env.TP_AUTO_REACHABLE_DP_URL = "https://dp.example.com"
@@ -1253,6 +1259,28 @@ class TestCreateDataPlaneRouting:
         po.k8s_create_dataplane_fresco.assert_not_called()
         assert po.page.fills["#data-plane-name-text-input"] == DP
         assert po.page.clicked("#data-plane-basics-btn")
+
+    @pytest.mark.parametrize("fresco", [True, False])
+    def test_route_resources_requested_refuse_the_gui_wizard_before_either_wizard_is_walked(self, fresco):
+        """PCP-26940: the GUI wizard cannot send route resources. With TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER set the Data Plane is
+        not registered through it at all, Fresco or legacy. The two tests above pin the other state (empty: both walk as before);
+        the value is set explicitly in both, because a mocked ENV answers every attribute with a truthy mock and would otherwise
+        decide the route."""
+        po = _make_po()
+        po.k8s_create_dataplane_fresco = MagicMock()
+        _present(po.loc(FRESCO_WIZARD_STEP if fresco else LEGACY_WIZARD_STEP_ACTIVE), matches=7 if fresco else 1)
+
+        with patch("page_object.po_dataplane.ReportYaml.is_dataplane_created", return_value=False), \
+             patch("page_object.po_dataplane.Util.check_dom_visibility", return_value=True), \
+             patch("page_object.po_dataplane.ENV") as env:
+            env.TP_AUTO_MAX_DATA_PLANE = 10
+            env.TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER = "openshiftRouter"
+            with pytest.raises(SystemExit):
+                po.k8s_create_dataplane(DP)
+
+        po.k8s_create_dataplane_fresco.assert_not_called()
+        assert po.page.fills == {}
+        assert not po.page.clicked("#register-dp-button")  # nothing was started
 
     def test_a_failed_registration_never_deletes_the_data_plane(self):
         """'Save' on Preview has already registered it, so delete-and-retry is destructive.

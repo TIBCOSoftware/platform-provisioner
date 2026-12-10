@@ -319,6 +319,41 @@ class Helper:
         return Helper.get_command_output("kubectl get secret auto-token -n automation -o jsonpath=\"{.data['auto-token']}\" | base64 --decode", is_print_error=False)
 
     @staticmethod
+    def get_helm_release_statuses(releases):
+        """Return {(release, namespace): status} for the given (release, namespace) pairs, where
+        status is e.g. "deployed", or None when that release is not installed or helm fails. A
+        helm failure is logged with helm's own message; this never raises.
+
+        ONE `helm list` call for all pairs, bounded by `timeout` - callers serve web requests, so
+        a hung API server must cost one bounded call, not one per release. `helm list` rather
+        than `helm status -o json`: a missing release is simply absent instead of an error, and
+        the output carries no release values. stderr is merged and `|| true` keeps the exit code
+        0, so helm's error text comes back for the log instead of being dropped."""
+        statuses = {pair: None for pair in releases}
+        if not statuses:
+            return statuses
+        names = "|".join(sorted({release for release, _ in statuses}))
+        command = f"timeout 15 helm list -A --filter '^({names})$' -o json 2>&1 || true"
+        try:
+            output = Helper.get_command_output(command, is_print_error=False)
+        except (Exception, SystemExit) as e:  # SystemExit: get_env_vars() exits on a refused kubeconfig
+            print(f"[WARN] Cannot check helm releases {names}: {e!r}")
+            return statuses
+        try:
+            listed = json.loads(output or "")
+        except ValueError:
+            reason = (output or "no output (timed out?)").strip()[:300]
+            print(f"[WARN] Cannot check helm releases {names}: {reason}")
+            return statuses
+        for item in listed if isinstance(listed, list) else []:
+            if not isinstance(item, dict):
+                continue
+            pair = (item.get("name"), item.get("namespace"))
+            if pair in statuses:  # same name in another namespace is a different release
+                statuses[pair] = item.get("status")
+        return statuses
+
+    @staticmethod
     def get_storage_class():
         return Helper.get_command_output("kubectl get sc | awk '/\\(default\\)/ {print $1}'", is_print_error=False)
 

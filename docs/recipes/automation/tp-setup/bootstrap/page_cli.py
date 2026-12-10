@@ -57,6 +57,7 @@ from api_object import (
     BmdpBw6Api,
     BmdpEmsApi,
     ConsoleApiClient,
+    ConsoleApiError,
     LicenseApi,
     O11yConsoleApi,
 )
@@ -172,39 +173,31 @@ def _run_api_steps():
     ColorLogger.info("=" * 60)
 
     # Step 1: OAuth token
-    token = os.environ.get("TIBCOP_CLI_OAUTH_TOKEN") or Helper.get_auto_token()
-    if not token:
-        ColorLogger.info("Step 1: No OAuth token cached — bootstrapping via IAT -> client -> token")
-        _bootstrap_oauth_token_via_iat()
-        token = Helper.get_auto_token()
-        if not token:
-            raise RuntimeError("Token bootstrap completed but auto-token secret read empty")
-    else:
-        ColorLogger.success("Step 1: OAuth token already available, skipping bootstrap")
-
-    # Step 2: Global O11Y resources
-    if not ENV.TP_AUTO_IS_CONFIG_O11Y:
-        ColorLogger.info("Step 2/3: TP_AUTO_IS_CONFIG_O11Y=false, skipping Global O11Y + activation")
-        return
+    token = _ensure_oauth_token()
 
     # cp_url is still needed by Step 3 (activation) regardless of the o11y path.
-    cp_url = os.environ.get("TIBCOP_CLI_CPURL", "").rstrip("/") or (ApiAuth.get_subscription_url() or "").rstrip("/")
+    cp_url = _cp_url()
 
-    # Raise on failure: every data plane later SWITCHES to this resource, so continuing
-    # without it guarantees the PCP-23553 failure mode (each data plane falling back to,
-    # or being reported as, something that is not the Global resource).
-    ColorLogger.info("Step 2: Creating Global O11Y resources")
-    if not _configure_o11y(ENV.TP_AUTO_DP_NAME_GLOBAL):
-        raise RuntimeError("Global o11y configuration failed; data planes have nothing to switch to")
+    # Step 2: Global O11Y resources
+    if ENV.TP_AUTO_IS_CONFIG_O11Y:
+        # Raise on failure: every data plane later SWITCHES to this resource, so continuing
+        # without it guarantees the PCP-23553 failure mode (each data plane falling back to,
+        # or being reported as, something that is not the Global resource).
+        ColorLogger.info("Step 2: Creating Global O11Y resources")
+        if not _configure_o11y(ENV.TP_AUTO_DP_NAME_GLOBAL):
+            raise RuntimeError("Global o11y configuration failed; data planes have nothing to switch to")
+    else:
+        ColorLogger.info("Step 2: TP_AUTO_IS_CONFIG_O11Y=false, skipping Global O11Y (activation upload still runs)")
 
     # Step 3: Global activation license file (optional)
     license_path = ENV.TP_AUTO_LICENSE_FILE_PATH
-    if license_path and os.path.isfile(license_path) and not cp_url:
+    have_license = bool(license_path and os.path.isfile(license_path))
+    if have_license and not cp_url:
         # Surface the skip: a configured license file is present but no cp_url was
         # resolved (e.g. o11y went via UI so cp_url was never required) — the upload
         # is skipped rather than silently dropped.
         ColorLogger.warning(f"Step 3: license file {license_path} present but no cp_url resolved; skipping Global activation upload")
-    if license_path and os.path.isfile(license_path) and cp_url:
+    elif have_license:
         ColorLogger.info(f"Step 3: Uploading Global activation file via API: {license_path}")
         result = LicenseApi(cp_url, token).upload_license_file(license_path, dp_id=None)
         if result:
@@ -213,7 +206,65 @@ def _run_api_steps():
         else:
             ColorLogger.warning("Step 3: Global activation file upload failed")
     else:
-        ColorLogger.info(f"Step 3: license file not found at {license_path}, skipping license file upload")
+        _warn_if_license_missing(f"Step 3: license file not found at {license_path}, skipping license file upload")
+
+
+def _warn_if_license_missing(info_msg):
+    """Log a missing license file: a WARNING when an app capability that needs the
+    activation entitlement is enabled (its apps may fail with entitlement errors, e.g.
+    "does not have entitlement to TIBCO_FLOGO_CCS"), otherwise the plain info message.
+    Never fatal: the activation-server path may still supply the entitlement."""
+    apps = [n for n, on in (("Flogo", ENV.TP_AUTO_IS_PROVISION_FLOGO),
+                            ("BWCE", ENV.TP_AUTO_IS_PROVISION_BWCE)) if on]
+    if apps:
+        ColorLogger.warning(f"{info_msg}; {'/'.join(apps)} enabled, apps may fail with entitlement errors without an activation file")
+    else:
+        ColorLogger.info(info_msg)
+
+
+def _cp_url():
+    """Tenant CP URL: TIBCOP_CLI_CPURL, else the subscription URL captured by the bootstrap."""
+    return os.environ.get("TIBCOP_CLI_CPURL", "").rstrip("/") or (ApiAuth.get_subscription_url() or "").rstrip("/")
+
+
+def _ensure_oauth_token():
+    """Step 1: return the OAuth token, bootstrapping it when none is usable.
+
+    A token given in TIBCOP_CLI_OAUTH_TOKEN is used as is. A cached auto-token that the
+    Control Plane rejects with 401 is replaced (PCP-28572: before, the CLI path stored an 8 h
+    client_credentials token, and a box deployed then kept a dead token that this step
+    accepted forever).
+    """
+    env_token = os.environ.get("TIBCOP_CLI_OAUTH_TOKEN")
+    token = env_token or Helper.get_auto_token()
+    if token and not env_token and _is_cached_token_rejected(token):
+        ColorLogger.warning("Step 1: the cached auto-token is rejected by the Control Plane (401), generating a new one")
+        token = None
+    if not token:
+        ColorLogger.info("Step 1: No usable OAuth token cached — bootstrapping via IAT -> client -> token")
+        _bootstrap_oauth_token_via_iat()
+        token = Helper.get_auto_token()
+        if not token:
+            raise RuntimeError("Token bootstrap completed but auto-token secret read empty")
+    else:
+        ColorLogger.success("Step 1: OAuth token already available, skipping bootstrap")
+    return token
+
+
+def _is_cached_token_rejected(token):
+    """True only when the Control Plane answers 401 to the cached token (expired or revoked).
+
+    Any other outcome (success, another HTTP error, a transport error) keeps the token: only a
+    definitive rejection is a reason to replace it.
+    """
+    base_url = _cp_url() or f"https://{ENV.DP_HOST_PREFIX}.{ENV.TP_AUTO_CP_SERVICE_DNS_DOMAIN}"
+    try:
+        ConsoleApiClient(base_url, token).get("/cp/v1/whoami")
+    except ConsoleApiError as e:
+        return e.status == 401
+    except Exception as e:
+        ColorLogger.warning(f"Could not check the cached auto-token ({type(e).__name__}: {e}); keeping it")
+    return False
 
 
 def _bootstrap_oauth_token_via_iat():
@@ -230,8 +281,18 @@ def _run_dp_o11y(cli, dp_name):
     The two are INDEPENDENT and are sequenced, not nested: a failed o11y switch must never
     skip the activation upload (PCP-23558).
     """
+    # nullcontext when the orchestrator did not supply a lock (standalone runs), so every
+    # report write below goes through ONE code path. ReportYaml is not thread-safe - each
+    # setter is a whole-file `yq -i` read-modify-write whose CalledProcessError is
+    # swallowed - and with o11y no longer serialised behind _gui_lock the DP and BMDP
+    # threads reach these writes concurrently for the first time.
+    report_lock = getattr(getattr(cli, "orchestrator", None), "report_lock", None) or contextlib.nullcontext()
+
     if not ENV.TP_AUTO_IS_CONFIG_O11Y:
-        ColorLogger.info("TP_AUTO_IS_CONFIG_O11Y is false, skipping DP-level O11Y config")
+        # The activation upload is independent of o11y (PCP-23558): still upload it.
+        ColorLogger.info("TP_AUTO_IS_CONFIG_O11Y is false, skipping DP-level O11Y config (activation upload still runs)")
+        if not ReportYaml.get_dataplane_info(dp_name, "activation"):
+            _run_dp_activation_upload(cli, dp_name, report_lock)
         return
 
     activation = ReportYaml.get_dataplane_info(dp_name, "activation")
@@ -240,12 +301,6 @@ def _run_dp_o11y(cli, dp_name):
         ColorLogger.success(f"DP '{dp_name}' O11Y already configured (report: o11yResources={o11y_done}, activation={activation}), skipping")
         return
 
-    # nullcontext when the orchestrator did not supply a lock (standalone runs), so every
-    # report write below goes through ONE code path. ReportYaml is not thread-safe - each
-    # setter is a whole-file `yq -i` read-modify-write whose CalledProcessError is
-    # swallowed - and with o11y no longer serialised behind _gui_lock the DP and BMDP
-    # threads reach these writes concurrently for the first time.
-    report_lock = getattr(getattr(cli, "orchestrator", None), "report_lock", None) or contextlib.nullcontext()
     try:
         ColorLogger.info("=" * 60)
         ColorLogger.info(f"CLI Mode - DP O11Y switch to Global for '{dp_name}'")
@@ -325,7 +380,7 @@ def _run_dp_activation_upload(cli, dp_name, report_lock):
             ColorLogger.error(f"DP-level O11Y activation upload failed: {e}")
             traceback.print_exc()
     else:
-        ColorLogger.info(f"license file not found at {license_path}, skipping DP activation file upload")
+        _warn_if_license_missing(f"license file not found at {license_path}, skipping DP activation file upload")
 
 
 def _run_cli_ems_provision(cli, dp_name):
@@ -534,7 +589,9 @@ def _run_api_bmdp_config(bmdp_name, report_lock):
             ColorLogger.error(f"BMDP O11Y configuration failed: {e}")
             traceback.print_exc()
 
-        _run_bmdp_activation_upload(client, bmdp_name, dp_id, report_lock)
+    # Sequenced after (not inside) the o11y gate: the activation upload is independent of
+    # o11y (PCP-23558), so it must also run when TP_AUTO_IS_CONFIG_O11Y is false.
+    _run_bmdp_activation_upload(client, bmdp_name, dp_id, report_lock)
 
     ColorLogger.success(f"BMDP API configuration completed for '{bmdp_name}'")
 
@@ -544,7 +601,7 @@ def _run_bmdp_activation_upload(client, bmdp_name, dp_id, report_lock):
     _run_dp_activation_upload — runs whatever the o11y step did (PCP-23558)."""
     license_path = ENV.TP_AUTO_LICENSE_FILE_PATH
     if not (license_path and os.path.isfile(license_path)):
-        ColorLogger.info(f"License file not found at {license_path}, skipping BMDP activation upload")
+        _warn_if_license_missing(f"License file not found at {license_path}, skipping BMDP activation upload")
         return
     try:
         token = Helper.get_auto_token()

@@ -31,8 +31,18 @@ if __name__ == "__main__":
         po_auth.login_check()
 
         po_settings = PageObjectSettings(page)
-        po_settings.set_mcp_server()
-        po_settings.set_oauth_token()
+        is_mcp_server_enabled = po_settings.set_mcp_server()
+        is_oauth_token_set = po_settings.set_oauth_token()
+        # PCP-28572: a failure of either step fails the run, so that the pipeline task retries
+        # it instead of finishing as OK. Without the MCP Servers enablement every CP-hosted MCP
+        # tools/call is rejected ("MCP access not allowed"). None means this Control Plane has
+        # no MCP Servers page.
+        if is_mcp_server_enabled is False:
+            Util.exit_error("MCP Servers could not be enabled in Settings -> MCP Servers.",
+                            page, "set_mcp_server.png")
+        if not is_oauth_token_set:
+            Util.exit_error("The OAuth token could not be created and stored.",
+                            page, "set_oauth_token.png")
     except Exception as e:
         current_filename = Path(__file__).stem
         Util.exit_error(f"Unhandled error: {e}", page, f"unhandled_error_{current_filename}.png")

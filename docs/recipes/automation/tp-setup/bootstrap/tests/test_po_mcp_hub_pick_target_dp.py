@@ -1702,3 +1702,181 @@ def test_refresh_404_no_dpname_still_aborts():
         with pytest.raises(SystemExit):
             po._refresh_and_count_tools(GW_ID, min_tools=1)
     assert exit_error.called
+
+
+# === PCP-25435: _register_review_and_deploy must fail loud, never log a false success ===
+#
+# Live proof on ins-syan-a73-mustck: the deploy POST was accepted (202, six times) while the
+# backend's ASYNC provisioning failed right after, every time (root cause: a DP Role missing
+# RBAC for the ingress controller's resource kind, now PCP-25469) — this method only watches
+# the POST, not that async result. When all three id-recovery fallbacks (POST response ->
+# post-deploy URL -> home-list by name) come up empty, it used to log success with id
+# 'unknown' and return "", letting the caller sail into add_mcp_server() and hang for ~56
+# minutes with no named cause. These pin the fix: fail loud instead.
+
+
+def test_register_review_and_deploy_fails_loud_when_gateway_id_unresolvable():
+    """All three fallbacks exhausted -> exit_error, never the misleading success log."""
+    po = _make_po()
+    _no_verify_error_banner(po)  # reach the id fallbacks, not the PCP-25522 banner check
+    po.page.expect_response.side_effect = Exception("Timeout 40000ms exceeded")
+    po.page.url = "https://cp-sub1.example.com/cp/mcphub/gateways/register"  # no id in the URL
+    po._open_gateway_from_home = MagicMock(return_value=None)  # home-list fallback also empty
+    with patch.object(PageObjectMcpHub, "_register_footer_button", return_value=MagicMock()), \
+         patch("page_object.po_mcp_hub.Util.check_dom_visibility", return_value=True), \
+         patch("page_object.po_mcp_hub.ColorLogger.success") as success_log, \
+         patch("page_object.po_mcp_hub.Util.exit_error", side_effect=SystemExit(1)) as exit_error:
+        with pytest.raises(SystemExit):
+            po._register_review_and_deploy(DP_NAME)
+    assert exit_error.called
+    assert "could not be confirmed" in exit_error.call_args[0][0]
+    assert po.page.expect_response.call_count == 3  # exhausted all 3 attempts, not fewer
+    success_log.assert_not_called()  # never "MCP Gateway deploy submitted (gateway id: unknown)"
+
+
+def test_register_review_and_deploy_returns_id_from_post_response():
+    """Control: a normal 202 response carrying an id returns it directly — the PCP-25435
+    fail-loud change must not disturb the working case."""
+    po = _make_po()
+    _no_verify_error_banner(po)
+    po.page.expect_response.return_value.__enter__.return_value = _deploy_post_202("real-gw-id")
+    with patch.object(PageObjectMcpHub, "_register_footer_button", return_value=MagicMock()), \
+         patch("page_object.po_mcp_hub.Util.check_dom_visibility", return_value=True), \
+         patch("page_object.po_mcp_hub.Util.exit_error",
+               side_effect=AssertionError("must not abort when the deploy POST carries an id")):
+        gid = po._register_review_and_deploy(DP_NAME)
+    assert gid == "real-gw-id"
+
+
+# === PCP-25522: a FAILED gateway deploy must stop the run at its cause ===================
+#
+# Live on ins-owen-mcp-79 (mcp-hub 1.22.0-alpha.79, base 1.22.0-alpha.71): the deploy POST
+# returned 202 with mcpgatewayDeployed=true, async provisioning failed 5s later
+# (ATMOSPHERE-11002, the DP Role lacked traefik IngressRoute RBAC — PCP-25469, fixed in base
+# alpha.75), and the Register wizard's Verify step showed 'Registration failed.'. Nothing
+# noticed: Finish was waited on for 120s, wait_for_gateway_deployed accepted the true flag,
+# and the run hung in the Add-server wizard on a Next that could never enable. The rows
+# below are verbatim from that run's trace.
+
+FAILED_DESC = ("Provisioning failed: Error while provisioning capability: "
+               "Failed to provision chart(s): [ tp-mcp-gateway-db36d1dvts1g00abnfvg]")
+VERIFY_DETAIL = ("The gateway could not be deployed. Check the Data Plane status and try "
+                 "again; if it keeps failing, review the Data Plane logs or contact your "
+                 "administrator.")
+
+
+def _assert_rerun_guidance(msg):
+    """Operator guidance must match what the Hub does: its discovery sync prunes a failed
+    deploy row (verified live on ins-owen-mcp-79), so the fix is "fix the cause, re-run" —
+    not "a re-run reuses the gateway, delete it first", which an earlier draft claimed."""
+    assert "re-run" in msg
+    assert "reuses" not in msg and "delete" not in msg.lower()
+
+
+def _no_verify_error_banner(po):
+    """The Verify step's failure banner is absent (MagicMock is_visible() is truthy otherwise)."""
+    po.page.get_by_test_id.return_value.first.is_visible.return_value = False
+
+
+def _footer(finish):
+    """_register_footer_button stub: the given Finish mock for 'Finish', a separate mock for
+    'Register & Deploy', so the submit click is not counted as a Finish click."""
+    submit = MagicMock()
+    return lambda label, test_id=None: finish if label == "Finish" else submit
+
+
+def _deploy_post_202(gateway_id):
+    resp = MagicMock()
+    resp.ok = True
+    resp.status = 202
+    resp.json.return_value = {"id": gateway_id, "mcpgatewayDeployed": True}
+    resp_info = MagicMock()
+    resp_info.value = resp
+    return resp_info
+
+
+@pytest.mark.parametrize("row", [
+    {"status": "failed", "description": FAILED_DESC},
+    # the health-check overwrites 'failed' with 'offline' within seconds; the description stays
+    {"status": "offline", "description": FAILED_DESC, "mcpgatewayDeployed": True},
+    {"status": "offline", "description": "Deploy failed: connect ECONNREFUSED"},
+    {"status": "offline", "description": "Re-provisioning failed: helm install timed out"},
+    {"status": "failed", "description": "A gateway for this capability instance already exists"},
+])
+def test_gateway_row_failed_detects_failed_deploys(row):
+    assert PageObjectMcpHub._gateway_row_failed(row) is True
+
+
+@pytest.mark.parametrize("row", [
+    {"status": "online", "description": ""},
+    {"status": "deploying", "description": "", "mcpgatewayDeployed": True},
+    {"status": "offline", "description": None},
+    {"status": "online", "description": "Team gateway; see the runbook if login failed: ask ops"},
+    # an online health-check does not clear the description: a gateway still serving after a
+    # failed upgrade/redeploy must not be failed as if its first deploy had broken
+    {"status": "online", "description": "Upgrade failed: helm upgrade timed out", "mcpgatewayDeployed": True},
+    {"status": "online", "description": FAILED_DESC, "mcpgatewayDeployed": True},
+    None,
+])
+def test_gateway_row_failed_false_for_healthy_or_pending_rows(row):
+    assert PageObjectMcpHub._gateway_row_failed(row) is False
+
+
+def test_wait_deployed_fails_loud_on_failed_row_despite_deployed_flag():
+    """The exact ins-owen-mcp-79 row: mcpgatewayDeployed TRUE, status offline, description
+    'Provisioning failed: …'. Must fail with the Hub's reason, never open the gateway as
+    deployed."""
+    po = _make_po()
+    po.page.context.request.get.return_value = _api_response(
+        [dict(_gw(id=GW_ID, name=GW_NAME, status="offline", deployed=True), description=FAILED_DESC)])
+    with patch.object(PageObjectMcpHub, "goto_gateway") as goto, \
+         patch("page_object.po_mcp_hub.Util.check_dom_visibility", return_value=True), \
+         patch("page_object.po_mcp_hub.Util.exit_error", side_effect=SystemExit(1)) as exit_error:
+        with pytest.raises(SystemExit):
+            po.wait_for_gateway_deployed(GW_ID, max_minutes=5)
+    assert FAILED_DESC in exit_error.call_args[0][0]
+    _assert_rerun_guidance(exit_error.call_args[0][0])
+    goto.assert_not_called()
+    assert po.page.context.request.get.call_count == 1  # first poll, not the 15-min budget
+
+
+def test_register_review_and_deploy_fails_loud_on_verify_error_banner():
+    """Verify step shows 'Registration failed.' -> exit with the banner detail; never click
+    Finish, never log the deploy as submitted, even though the 202 carried an id."""
+    po = _make_po()
+    banner = MagicMock()
+    banner.first.is_visible.return_value = True
+    banner.first.inner_text.return_value = VERIFY_DETAIL
+    po.page.get_by_test_id.return_value = banner
+    po.page.expect_response.return_value.__enter__.return_value = _deploy_post_202("bdfaf60d")
+    finish = MagicMock()
+    finish.is_enabled.return_value = False  # Finish stays disabled on a failed Verify
+    with patch.object(PageObjectMcpHub, "_register_footer_button", side_effect=_footer(finish)), \
+         patch("page_object.po_mcp_hub.Util.check_dom_visibility", return_value=True), \
+         patch("page_object.po_mcp_hub.ColorLogger.success") as success_log, \
+         patch("page_object.po_mcp_hub.Util.exit_error", side_effect=SystemExit(1)) as exit_error:
+        with pytest.raises(SystemExit):
+            po._register_review_and_deploy(DP_NAME)
+    po.page.get_by_test_id.assert_any_call("register-verify-error")
+    po.page.get_by_test_id.assert_any_call("register-verify-error-detail")
+    assert VERIFY_DETAIL in exit_error.call_args[0][0]
+    _assert_rerun_guidance(exit_error.call_args[0][0])
+    finish.click.assert_not_called()
+    success_log.assert_not_called()
+
+
+def test_register_review_and_deploy_waits_for_finish_then_clicks():
+    """Control: no banner, Finish enables on the third poll -> click it and return the id."""
+    po = _make_po()
+    _no_verify_error_banner(po)
+    po.page.expect_response.return_value.__enter__.return_value = _deploy_post_202("gw-ok")
+    finish = MagicMock()
+    finish.is_enabled.side_effect = [False, False, True]
+    with patch.object(PageObjectMcpHub, "_register_footer_button", side_effect=_footer(finish)), \
+         patch("page_object.po_mcp_hub.Util.check_dom_visibility", return_value=True), \
+         patch("page_object.po_mcp_hub.Util.exit_error",
+               side_effect=AssertionError("must not abort on a healthy Verify")):
+        gid = po._register_review_and_deploy(DP_NAME)
+    assert gid == "gw-ok"
+    assert finish.is_enabled.call_count == 3
+    finish.click.assert_called()

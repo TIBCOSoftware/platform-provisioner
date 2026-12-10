@@ -13,6 +13,8 @@
 - `CpRestApi`: capability FQDNs (BWCE/BW5CE/FLOGO) via curl through TibcopBase.
 - `CapabilityVersionApi`: capability / Flogo connector version lookup.
 - `AppEndpointApi`: make app endpoint public and verify reachability.
+- `CpCapabilityApi`: provision capabilities via the public CP API (SB; tibcop cannot).
+- `SpringBootApi`: Spring Boot capability buildpack/build/deploy/endpoint/scale API.
 """
 
 from api_object.client import ConsoleApiClient, ConsoleApiError
@@ -21,6 +23,8 @@ from api_object.o11y_console import O11yConsoleApi, O11yConsoleError, O11yDataPl
 from api_object.call_cp_rest_api import CpRestApi
 from api_object.get_capability_version import CapabilityVersionApi
 from api_object.test_app_endpoint import AppEndpointApi
+from api_object.cp_capability import CpCapabilityApi, RedactedApiError
+from api_object.springboot import SpringBootApi
 from api_object.api_auth import ApiAuth, ApiAuthError
 from api_object.bmdp_bw5 import BmdpBw5Api
 from api_object.bmdp_bw6 import BmdpBw6Api
@@ -38,6 +42,9 @@ __all__ = [
     "CpRestApi",
     "CapabilityVersionApi",
     "AppEndpointApi",
+    "CpCapabilityApi",
+    "RedactedApiError",
+    "SpringBootApi",
     "ApiAuth",
     "ApiAuthError",
     "BmdpBw5Api",

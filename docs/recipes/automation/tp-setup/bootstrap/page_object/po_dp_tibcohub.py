@@ -60,14 +60,14 @@ class PageObjectDataPlaneTibcoHub(PageObjectDataPlane):
 
             # step1: Resources for TibcoHub capability
             if self.page.locator('#storage-class-resource-table').is_visible():
-                self.page.locator('#storage-class-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)).locator('label').wait_for(state="visible")
-                self.page.locator('#storage-class-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)).locator('label').click()
+                self.page.locator('#storage-class-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)).wait_for(state="visible")
+                self.select_resource_row(self.page.locator('#storage-class-resource-table tr', has=self.page.locator('td', has_text=ENV.TP_AUTO_STORAGE_CLASS)))
                 print(f"Selected '{ENV.TP_AUTO_STORAGE_CLASS}' Storage Class for TibcoHub capability")
 
             if ENV.TP_AUTO_INGRESS_OBJECT == "gateway":
                 # CP 1.17 wizard splits Ingress vs Gateway via an `ingressRouteType-GATEWAYAPI`
                 # radio. CP 1.18 dropped that radio: Ingress and Gateway entries coexist in a
-                # single Route Resource table and the row label is clicked directly. Click the
+                # single Route Resource table and the row is selected directly. Click the
                 # radio only when present.
                 gw_radio = self.page.locator('label[for="ingressRouteType-GATEWAYAPI"]')
                 if gw_radio.is_visible():
@@ -83,8 +83,8 @@ class PageObjectDataPlaneTibcoHub(PageObjectDataPlane):
             # CP 1.18+ renamed #ingress-resource-table to #route-resource-table
             ingress_table_sel = "#ingress-resource-table, #route-resource-table"
             if self.page.locator(ingress_table_sel).first.is_visible():
-                self.page.locator(ingress_table_sel).first.locator('tr', has=self.page.locator('td', has_text=route_resource)).locator('label').wait_for(state="visible")
-                self.page.locator(ingress_table_sel).first.locator('tr', has=self.page.locator('td', has_text=route_resource)).locator('label').click()
+                self.page.locator(ingress_table_sel).first.locator('tr', has=self.page.locator('td', has_text=route_resource)).wait_for(state="visible")
+                self.select_resource_row(self.page.locator(ingress_table_sel).first.locator('tr', has=self.page.locator('td', has_text=route_resource)))
                 print(f"Selected '{route_resource}' Ingress/Route for TibcoHub capability")
 
             self.page.locator("#btnNextCapabilityProvision", has_text="Next").click()

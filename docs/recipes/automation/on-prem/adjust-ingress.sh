@@ -19,12 +19,18 @@
 #######################################
 # adjust-ingress.sh: this script will adjust the recipe for the ingress/gateway implementation
 # Globals:
-#   None
+#   OPENSHIFT_APPS_DOMAIN: (option 8 only) the OpenShift router's apps domain, default
+#          apps-crc.testing. The MCP Hub gateway's public host is mcp-hub-<dp>.<apps domain>.
 # Arguments:
-#   0 - 7: the choice of the ingress implementation (1=nginx, 2=traefik, 3=nginx gateway
+#   0 - 8: the choice of the ingress implementation (1=nginx, 2=traefik, 3=nginx gateway
 #          fabric, 4=haproxy, 5=istio gateway, 6=traefik gateway, 7=netscaler cpx gateway
-#          controller, 0=exit). Any other non-empty value is rejected with exit 1; no
-#          argument at all (or an empty one) opens the interactive menu.
+#          controller, 8=openshift router, 0=exit). Any other non-empty value is rejected with
+#          exit 1; no argument at all (or an empty one) opens the interactive menu.
+#          8 does everything 2 does (the CP, infra and the Flogo/BW/SB routes stay on traefik)
+#          and in addition registers the Data Plane with OpenShift-router route resources and
+#          gives the MCP Hub gateway an OpenShift Route (PCP-26940). Use it on OpenShift only.
+#          It needs the automation in CLI mode (GUI_TP_AUTO_USE_CLI=true): only the CLI path can
+#          send route resources, and the GUI path stops before it launches a browser.
 # Returns:
 #   None
 # Notes:
@@ -45,8 +51,9 @@ function adjust_ingress() {
       echo "5. Adjust for istio gateway"
       echo "6. Adjust for traefik gateway"
       echo "7. Adjust for netscaler cpx gateway controller"
+      echo "8. Adjust for openshift router (CP on traefik; Data Plane routes and MCP Hub gateway on the OpenShift router; needs CLI mode)"
       echo "0. Exit"
-      read -rp "Enter your choice (0-7): " choice
+      read -rp "Enter your choice (0-8): " choice
     fi
 
     case $choice in
@@ -426,6 +433,29 @@ function adjust_ingress() {
           yq eval -i '(.meta.guiEnv.GUI_TP_INGRESS_OBJECT = "gateway")' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_TP_GATEWAY_NAME = env(TP_GATEWAY_NAME))' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_TP_INGRESS_GATEWAY_NAMESPACE = env(TP_INGRESS_CONTROLLER_SERVICE_NAMESPACE))' "$_recipe_file_name"
+        fi
+
+        break
+        ;;
+      8)
+        # PCP-26940: OpenShift. Everything option 2 does (the CP, infra, o11y, the CoreDNS target and the Flogo/BW/SB routes
+        # stay on traefik), plus: the Data Plane is registered through the CP API with OpenShift-router route resources, so
+        # its capabilities render Routes, and the MCP Hub gateway's ingress is an OpenShift Route. The global
+        # TP_AUTO_INGRESS_CONTROLLER stays traefik on purpose: it also names the Flogo/BW/SB routes and their endpoint checks.
+        adjust_ingress 2
+        echo "Adjusting for the openshift router (Data Plane routes and the MCP Hub gateway)..."
+        _recipe_file_name="05-tp-auto-deploy-dp.yaml"
+        export TP_OPENSHIFT_INGRESS_CONTROLLER="openshiftRouter"
+        export TP_OPENSHIFT_INGRESS_CLASS_NAME="openshift-default"
+        # no port: the DP chart appends :80 and the CP API rejects a port
+        export TP_OPENSHIFT_ROUTER_SERVICE_DNS="router-internal-default.openshift-ingress.svc.cluster.local"
+        export TP_OPENSHIFT_APPS_DOMAIN="${OPENSHIFT_APPS_DOMAIN:-apps-crc.testing}"
+        if [[ -f "${_recipe_file_name}" ]]; then
+          yq eval -i '(.meta.guiEnv.GUI_TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER = env(TP_OPENSHIFT_INGRESS_CONTROLLER))' "$_recipe_file_name"
+          yq eval -i '(.meta.guiEnv.GUI_TP_AUTO_DP_ROUTE_CONTROLLER_SERVICE_DNS = env(TP_OPENSHIFT_ROUTER_SERVICE_DNS))' "$_recipe_file_name"
+          yq eval -i '(.meta.guiEnv.GUI_TP_AUTO_MCP_HUB_INGRESS_CONTROLLER = env(TP_OPENSHIFT_INGRESS_CONTROLLER))' "$_recipe_file_name"
+          yq eval -i '(.meta.guiEnv.GUI_TP_AUTO_MCP_HUB_INGRESS_CLASS_NAME = env(TP_OPENSHIFT_INGRESS_CLASS_NAME))' "$_recipe_file_name"
+          yq eval -i '(.meta.guiEnv.GUI_TP_AUTO_MCP_HUB_FQDN_DOMAIN = env(TP_OPENSHIFT_APPS_DOMAIN))' "$_recipe_file_name"
         fi
 
         break

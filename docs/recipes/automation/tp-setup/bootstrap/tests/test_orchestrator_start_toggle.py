@@ -139,7 +139,7 @@ def test_start_disabled_preserves_other_config_keys(tmp_path, scratch):
         "replicas": 1,
         "resourceLimits": {"limits": {"cpu": "1", "memory": "4Gi"}},
         "systemProperties": [{"name": "BW_ENGINE_THREADCOUNT", "value": "8", "type": "integer"}],
-        "tags": ["cli-created"],
+        "tags": ["clicreated"],
     }
     source = write_config(tmp_path, original)
 

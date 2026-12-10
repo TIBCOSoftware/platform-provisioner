@@ -26,6 +26,8 @@
 # (and therefore before any page_object import). utils.helper imports no project
 # modules of its own, so importing it here does not trigger utils.env.
 
+import pytest
+
 import utils.helper as _helper
 
 
@@ -43,3 +45,30 @@ for _name in (
     "get_storage_class",
 ):
     setattr(_helper.Helper, _name, staticmethod(_quiet_autodetect))
+
+
+@pytest.fixture(scope="module")
+def playwright():
+    """The one sync Playwright of the pytest process.
+
+    Sync Playwright allows one running instance per thread, and the e2e session fixture keeps
+    Util._playwright running until the session ends, so a browser test reuses that instance.
+    Module scope stops an owned instance before a later e2e module starts Util's own.
+    """
+    from playwright.sync_api import sync_playwright
+    from utils.util import Util
+
+    if Util._playwright is not None:
+        yield Util._playwright
+        return
+    with sync_playwright() as p:
+        yield p
+
+
+@pytest.fixture(scope="module")
+def browser(playwright):
+    b = playwright.chromium.launch(headless=True)
+    try:
+        yield b
+    finally:
+        b.close()

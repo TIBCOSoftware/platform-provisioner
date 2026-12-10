@@ -16,6 +16,7 @@
 
 import json
 import re
+import time
 from urllib.parse import urlparse
 
 from page_object.po_global import PageObjectGlobal
@@ -58,6 +59,19 @@ BMDP_REGISTER_COMMAND_TITLES = (
 BMDP_REGISTER_COMMAND_TITLES_FOLDED = tuple(t.casefold() for t in BMDP_REGISTER_COMMAND_TITLES)
 HELM_REPO_COMMAND_TITLE = BMDP_REGISTER_COMMAND_TITLES[0]
 SERVICE_ACCOUNT_COMMAND_TITLE = BMDP_REGISTER_COMMAND_TITLES[2]
+
+# Tooltip that explains why the Control Tower 'Start' button is disabled (e.g. "HAWK chart is
+# required for control tower data plane registration."), tried in order (PCP-28817):
+#   1. the id the trigger's aria-describedby names;
+#   2. the tooltip inside the same pl-tooltip as the button. CP 1.23 renders the tooltip's id as
+#      the literal string "control-tower+'-dp-register-button-tooltip'" (a template concatenation
+#      typo), so the id in (1) matches nothing and the real reason was reported as
+#      "unknown prerequisite".
+# The tooltip is hidden until hover, so its text is read without a visibility check.
+BMDP_START_DISABLED_TOOLTIPS = (
+    "#control-tower-dp-register-button-tooltip",
+    '.pl-tooltip:has(#select-control-tower-dp-button) [role="tooltip"]',
+)
 
 # --- CP 1.21 Fresco Register-Data-Plane wizard (PCP-24237) ---------------------------------
 # CP 1.21 rebuilt BOTH register wizards - 'Register Kubernetes Data Plane' and 'Register Control
@@ -215,15 +229,43 @@ class PageObjectDataPlane(PageObjectGlobal):
         else:
             Util.exit_error(f"{capability} capability is not provisioned yet.", self.page, f"{card_id}_goto_capability.png")
 
+    @staticmethod
+    def selector_app_name_link():
+        # The native apps table renders td.app-name; tibco-table renders div.app-name in a cell.
+        return "apps-list .app-name a"
+
+    @staticmethod
+    def selector_app_name():
+        # A link when the capability is installed, plain text otherwise. The cell also holds
+        # the auto-discovered tooltip, so the cell text is not the app name.
+        return ".app-name > :is(a, span)"
+
+    @staticmethod
+    def app_name_text(app_name):
+        # A has_text string is a case-insensitive substring match: 'flogo-app' would also
+        # match a 'flogo-app-v2' row.
+        return re.compile(rf"^\s*{re.escape(app_name)}\s*$")
+
+    @staticmethod
+    def selector_app_row(capability):
+        # tibco-table rows carry no capability class or id, so the capability icon path is the
+        # only per-row capability marker there. The native table keeps its capability class.
+        return (f"#app-list-table tr.{capability.upper()}, "
+                f"apps-list tibco-table tr:has(img.capability-image[src*='/{capability.lower()}/'])")
+
+    def _app_row(self, capability, app_name):
+        return self.page.locator(self.selector_app_row(capability),
+                                 has=self.page.locator(self.selector_app_name(), has_text=self.app_name_text(app_name)))
+
     def goto_app_detail(self, dp_name, app_name, app_selector_path):
         ColorLogger.info(f"Going to app '{app_name}' detail page")
         self.goto_dataplane(dp_name)
         is_app_visible = Util.refresh_until_success(self.page,
-                                                    self.page.locator("apps-list td.app-name a", has_text=app_name),
-                                                    self.page.locator("apps-list td.app-name a", has_text=app_name),
+                                                    self.page.locator(self.selector_app_name_link(), has_text=self.app_name_text(app_name)).first,
+                                                    self.page.locator(self.selector_app_name_link(), has_text=self.app_name_text(app_name)).first,
                                                     "App detail page is load.")
         if is_app_visible:
-            self.page.locator("apps-list td.app-name a", has_text=app_name).click()
+            self.page.locator(self.selector_app_name_link(), has_text=self.app_name_text(app_name)).first.click()
             print(f"Clicked app '{app_name}'")
             self.page.locator(app_selector_path, has_text=app_name).wait_for(state="visible")
             print(f"Navigated to app '{app_name}' detail page")
@@ -263,6 +305,29 @@ class PageObjectDataPlane(PageObjectGlobal):
             self.page.wait_for_timeout(500)
         Util.warning_screenshot("A dialog overlay is still covering the page; navigation may be blocked.", self.page, "provision_capability-overlay.png")
         return False
+
+    def select_resource_row(self, row):
+        """Select a row of a capability wizard's Resources step (storage / route / db tables).
+
+        The shared CP capability-resources component used to render each row's radio as a
+        UXPL `<input type="radio">` plus a styled `<label for=...>`, and the label was the
+        click target. CP 1.22 (tp-cp-web-server PCP-22553) migrated the rows to Fresco's
+        `<tibco-radiobutton>`, which renders no `<label>` at all - so `row.locator('label')`
+        never resolves and the click times out (PCP-25229).
+
+        Branch on which markup the row carries rather than assuming either: older CPs keep
+        the proven label click, and the Fresco row's radio input is checked directly.
+        The legacy probe is `label[for]` - the radio's own label - so an unrelated <label> in
+        some other cell cannot steer a Fresco row onto the label path. The Fresco locator is
+        `input[type="radio"]` rather than EMS's `input.p-radiobutton-input`, because that
+        class is a PrimeNG internal of <tibco-radiobutton> nobody has inspected here, while
+        type=radio holds for any radio implementation. force=True because the radio input is
+        the transparent layer over the styled box, the same reason EMS checks it with force.
+        """
+        if row.locator('label[for]').count() > 0:
+            row.locator('label[for]').click()
+        else:
+            row.locator('input[type="radio"]').check(force=True)
 
     # --- Fresco Register-Data-Plane wizard (CP 1.21+, PCP-24237) ----------------------------
     # Shared by the Kubernetes and the Control Tower flows: the two differ only in which steps
@@ -572,7 +637,7 @@ class PageObjectDataPlane(PageObjectGlobal):
             print(f"Checking if {capability} app '{app_name}' is already created...")
             self.page.locator("apps-list").wait_for(state="visible")
             self.page.wait_for_timeout(3000)
-            if self.page.locator("#app-list-table tr.pl-table__row td.app-name", has_text=app_name).is_visible():
+            if self.page.locator(f"apps-list {self.selector_app_name()}", has_text=self.app_name_text(app_name)).first.is_visible():
                 ColorLogger.success(f"{capability} app '{app_name}' is already created.")
                 return True
             else:
@@ -588,7 +653,7 @@ class PageObjectDataPlane(PageObjectGlobal):
             self.goto_dataplane(dp_name)
             print(f"Checking if {capability} app '{app_name}' is already running...")
             self.page.wait_for_timeout(3000)
-            if self.page.locator(f"#app-list-table tr.{capability.upper()}", has=self.page.locator("td.app-name", has_text=app_name)).locator("td", has_text="Running").is_visible():
+            if self._app_row(capability, app_name).locator("td", has_text="Running").is_visible():
                 ColorLogger.success(f"{capability} app '{app_name}' is already running.")
                 ReportYaml.set_capability_app_info(dp_name, capability, app_name, "status", "Running")
                 return True
@@ -604,30 +669,45 @@ class PageObjectDataPlane(PageObjectGlobal):
         self.goto_left_navbar_dataplane()
 
         is_dataplane_visible = Util.refresh_until_success(self.page,
-                                                          self.page.locator('.data-plane-name', has_text=dp_name),
+                                                          self._dataplane_name_locator(dp_name),
                                                           self.page.locator(".data-planes-content"),
                                                           "DataPlane list page is load.")
 
         if is_dataplane_visible:
-            self.page.locator('data-plane-card', has=self.page.locator('.data-plane-name', has_text=dp_name)).locator('.delete-dp-dropdown button').nth(0).click()
-            print(f"Clicked '...' icon in Data Plane {dp_name} card")
-            self.page.locator(".is-shown .pl-dropdown-menu__action", has_text="Delete Data Plane").nth(0).wait_for(state="visible")
-            # check if 'Force Delete Data Plane' is visible, use Force Delete Data Plane as first choice
-            if self.page.locator(".is-shown .pl-dropdown-menu__action", has_text="Force Delete Data Plane").is_visible():
-                self.page.locator(".is-shown .pl-dropdown-menu__action", has_text="Force Delete Data Plane").click()
+            # Branch on the cards' own menu, not on is_fresco: CP 1.20 and 1.21 render tibco-header with the legacy
+            # card menu. Read it once the target card is drawn: the cards render only after the list's data calls return.
+            is_fresco_menu = self.page.locator('data-plane-card .delete-dp-dropdown tibco-menutrigger').count() > 0
+            print(f"Data Plane {dp_name} card uses the {'Fresco tibco-menutrigger' if is_fresco_menu else 'legacy pl-dropdown'} action menu")
+            if is_fresco_menu:
+                if not self.k8s_click_fresco_delete_dataplane_item(dp_name):
+                    ColorLogger.warning(f"Data Plane '{dp_name}' does not exist.")
+                    return
             else:
-                self.page.locator(".is-shown .pl-dropdown-menu__action", has_text="Delete Data Plane").nth(0).click()
+                if self._dataplane_card(dp_name).count() == 0:
+                    ColorLogger.warning(f"Data Plane '{dp_name}' does not exist.")
+                    return
+                self._dataplane_card(dp_name).locator('.delete-dp-dropdown button').nth(0).click()
+                print(f"Clicked '...' icon in Data Plane {dp_name} card")
+                self.page.locator(".is-shown .pl-dropdown-menu__action", has_text="Delete Data Plane").nth(0).wait_for(state="visible")
+                # check if 'Force Delete Data Plane' is visible, use Force Delete Data Plane as first choice
+                if self.page.locator(".is-shown .pl-dropdown-menu__action", has_text="Force Delete Data Plane").is_visible():
+                    self.page.locator(".is-shown .pl-dropdown-menu__action", has_text="Force Delete Data Plane").click()
+                else:
+                    self.page.locator(".is-shown .pl-dropdown-menu__action", has_text="Delete Data Plane").nth(0).click()
             print(f"Clicked 'Delete Data Plane' menu item")
             self.page.locator(".delete-dp-modal").wait_for(state="visible")
             print("'Delete Data Plane' dialog popup.")
             if Util.check_dom_visibility(self.page, self.page.locator(".delete-dp-modal #download-commands"), 2, 4):
                 print("Delete Data Plane command is displayed.")
-                # Note: the label height is too small, need to adjust it to trigger click event
-                self.page.evaluate("""
-                    document.querySelector(".delete-dp-modal label[for='agree-delete-btn']").style.minHeight = '20px';
-                    document.querySelector(".delete-dp-modal label[for='agree-delete-btn']").style.width = '100%';
-                """)
-                self.page.locator(".delete-dp-modal label[for='agree-delete-btn']").click()
+                # PCP-25435: target the checkbox itself rather than its undersized label.
+                # A coordinate-based force=True click on the label is risky on a teardown
+                # path — it lands at the label's computed centre point, which could hit a
+                # different element if anything overlaps, silently leaving the DP
+                # undeleted. check() on the input both bypasses the same actionability
+                # check (force=True) AND asserts the box actually ends up checked,
+                # raising instead of silently no-opping. No page.evaluate() needed either
+                # way (that raises EvalError on a CSP-strict CP).
+                self.page.locator(".delete-dp-modal #agree-delete-btn").check(force=True)
                 print("Clicked confirm checkbox")
                 # Teardown: a failing delete script must not stop the flow before it clicks
                 # confirm and clears the report entry. See k8s_run_dataplane_command's docstring.
@@ -636,14 +716,51 @@ class PageObjectDataPlane(PageObjectGlobal):
 
             self.page.locator(".delete-dp-modal #confirm-button").click()
             print("Clicked 'Delete' button in Delete Data Plane dialog")
-            if Util.wait_for_success_message(self.page, 5):
-                print("'Delete Data Plane' success message is displayed.")
-                self.page.locator('.data-plane-name', has_text=dp_name).wait_for(state="detached")
-                ColorLogger.success(f"Deleted Data Plane '{dp_name}'")
-                ReportYaml.remove_dataplane(dp_name)
+            # PCP-28817: the card leaving the list is the proof of deletion. The old 5 s wait for a
+            # notification gave up while the CP was still deleting (a force delete takes longer on
+            # CP 1.23) and the case then exited 0 whether or not the data plane was gone.
+            if not self._wait_dataplane_deleted(dp_name):
+                Util.exit_error(f"Data Plane '{dp_name}' was not deleted.", self.page, "delete_dp_not_deleted.png")
+            ColorLogger.success(f"Deleted Data Plane '{dp_name}'")
+            ReportYaml.remove_dataplane(dp_name)
         else:
             ColorLogger.warning(f"Data Plane '{dp_name}' does not exist.")
             return
+
+    def _wait_dataplane_deleted(self, dp_name, interval=5, max_wait=180):
+        """True once the Data Plane's card has left the list; False on an error notification or timeout."""
+        start = time.time()
+        while True:
+            if self.page.locator(".pl-notification--error").is_visible():
+                print(f"Delete Data Plane '{dp_name}': the Control Plane showed an error notification.")
+                return False
+            if self._dataplane_name_locator(dp_name).count() == 0:
+                return True
+            elapsed = int(time.time() - start)
+            if elapsed >= max_wait:
+                print(f"Delete Data Plane '{dp_name}': the card is still listed after {max_wait} seconds.")
+                return False
+            print(f"Waiting for Data Plane '{dp_name}' to leave the list... ({elapsed}/{max_wait}s)")
+            time.sleep(interval)
+
+    def k8s_click_fresco_delete_dataplane_item(self, dp_name):
+        # The popup menu is appended to body, outside the card, and the menu of a card opened
+        # before can still be attached while it animates out, so the items are matched by the
+        # card's dp_id. The force item renders only for a processed Data Plane and stays
+        # aria-disabled without admin permission.
+        if self._dataplane_card(dp_name).count() == 0:
+            return False
+        self._dataplane_card(dp_name).locator('.delete-dp-dropdown button').first.click()
+        print(f"Clicked '...' icon in Data Plane {dp_name} card")
+        dp_id = self._dataplane_card(dp_name).locator('.delete-dp-dropdown').first.get_attribute("id").removeprefix("delete-dp-icon-")
+        delete_item = f'li[role="menuitem"][id="dp-delete-btn-{dp_id}"]'
+        force_item = f'li[role="menuitem"][id="dp-force-delete-btn-{dp_id}"]'
+        self.page.locator(delete_item).wait_for(state="visible")
+        if self.page.locator(force_item).is_visible() and self.page.locator(force_item).get_attribute("aria-disabled") == "false":
+            self.page.locator(force_item).click()
+        else:
+            self.page.locator(delete_item).click()
+        return True
 
     def k8s_create_dataplane(self, dp_name, retry=0):
         if ReportYaml.is_dataplane_created(dp_name):
@@ -660,6 +777,18 @@ class PageObjectDataPlane(PageObjectGlobal):
             ReportYaml.set_dataplane(dp_name)
             ColorLogger.success(f"DataPlane '{dp_name}' is already created.")
             return
+
+        # PCP-26940: route resources are sent by the CLI registration only (api_object/dp_register.py); this wizard cannot send
+        # them. Refuse here, at the one place a Data Plane is registered through the GUI, so that no entry point (page_dp.py in
+        # either mode, case/k8s_create_dp.py, the server) can build a Data Plane on the built-in routing and end green. A Data
+        # Plane the CLI already registered returned above.
+        if ENV.TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER:
+            Util.exit_error(
+                "TP_AUTO_DP_ROUTE_INGRESS_CONTROLLER is set, but this Data Plane would be registered through the GUI wizard, which "
+                "cannot send route resources: it would be built on the built-in routing. Register it through the CLI "
+                "(GUI_TP_AUTO_USE_CLI=true, exactly that spelling) or leave the TP_AUTO_DP_ROUTE_* variables empty "
+                "(ingress option 8 sets them).",
+                self.page, "k8s_create_dataplane.png")
 
         self.page.click("#register-dp-button")
         if not Util.check_dom_visibility(self.page, self.page.locator("#select-existing-dp-button"), 10, 60, True):
@@ -862,6 +991,15 @@ class PageObjectDataPlane(PageObjectGlobal):
             self.fresco_fill_by_form_control("customCertificateSecretName", "self-signed-cert",
                                              "Custom Certificate Secret Name")
 
+    def _bmdp_start_disabled_hint(self):
+        """Text of the tooltip explaining why the Control Tower 'Start' button is disabled."""
+        for selector in BMDP_START_DISABLED_TOOLTIPS:
+            if self.page.locator(selector).count() == 1:
+                text = (self.page.locator(selector).text_content() or "").strip()
+                if text:
+                    return text
+        return "unknown prerequisite"
+
     def k8s_create_bmdp(self, dp_name, retry=0):
         ColorLogger.info(f"Creating k8s Data Plane '{dp_name}'...")
         # Validate the namespace once, up front. Several steps below hand it to commands that run
@@ -913,10 +1051,8 @@ class PageObjectDataPlane(PageObjectGlobal):
         # check if #select-control-tower-dp-button is disabled, if it's disabled, should return error, and exit.
         start_btn = self.page.locator("#select-control-tower-dp-button")
         if "pcp-disabled" in (start_btn.get_attribute("class") or ""):
-            tooltip = self.page.locator("#control-tower-dp-register-button-tooltip")
-            hint = tooltip.text_content(timeout=3000) if tooltip.is_visible(timeout=2000) else "unknown prerequisite"
             Util.exit_error(
-                f"Control Tower DP 'Start' button is disabled: {hint}",
+                f"Control Tower DP 'Start' button is disabled: {self._bmdp_start_disabled_hint()}",
                 self.page, "bmdp_button_disabled.png"
             )
 
@@ -1377,6 +1513,9 @@ class PageObjectDataPlane(PageObjectGlobal):
 
     def _dataplane_name_locator(self, dp_name):
         return self.page.locator('.data-plane-name', has_text=self._exact_name_pattern(dp_name)).first
+
+    def _dataplane_card(self, dp_name):
+        return self.page.locator('data-plane-card', has=self.page.locator('.data-plane-name', has_text=self._exact_name_pattern(dp_name)))
 
     def _is_dataplane_status_green(self, dp_name):
         """Health oracle for one data plane card in the Data Planes list.
@@ -1895,16 +2034,15 @@ class PageObjectDataPlane(PageObjectGlobal):
         ColorLogger.info(f"Deleting {capability} app '{app_name}' in DataPlane {dp_name}")
         self.goto_dataplane(dp_name)
         self.page.wait_for_timeout(3000)
-        app_row = self.page.locator(f"#app-list-table tr.{capability.upper()}", has=self.page.locator("td.app-name", has_text=app_name))
-        if app_row.is_visible():
-            app_row.locator(".actions a:has(svg[id^='delete'])").click()
+        if self._app_row(capability, app_name).is_visible():
+            self._app_row(capability, app_name).locator(".actions a:has(svg[id^='delete'])").click()
             print(f"Clicked 'Delete' icon in app '{app_name}' row")
             self.page.locator(".confirmation .pl-modal__container").wait_for(state="visible")
             print(f"Delete confirmation dialog is displayed.")
             self.page.locator(".confirmation #confirm-button", has_text="Yes").click()
             print("Clicked 'Yes' button in confirmation dialog")
             self.page.wait_for_timeout(2000)
-            if not self.page.locator(f"#app-list-table tr.{capability.upper()}", has=self.page.locator("td.app-name", has_text=app_name)).is_visible():
+            if not self._app_row(capability, app_name).is_visible():
                 ColorLogger.success(f"Deleted {capability} app '{app_name}' in DataPlane {dp_name}")
                 ReportYaml.remove_capability_app(dp_name, capability, app_name)
         else:

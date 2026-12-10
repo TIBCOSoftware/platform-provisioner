@@ -31,6 +31,33 @@
 #   ./adjust-recipe.sh 1
 #######################################
 
+#######################################
+# Write the JDBC driver for tibco-cp-base into the CP recipe. Like the DB engine it has to be
+# WRITTEN: common::export_variables exports the recipe's own guiEnv unconditionally, so an
+# exported GUI_CP_JDBC_DRIVER_* alone is a silent no-op. tp-install-on-prem.sh carries a
+# byte-identical copy (a unit test enforces it); change both together.
+# Globals:
+#   GUI_TP_JDBC_DRIVER_IMAGE_NAME, GUI_TP_JDBC_DRIVER_IMAGE_TAG, GUI_TP_JDBC_DRIVER_PVC_CLAIM
+# Arguments:
+#   1 - the CP recipe file (02-tp-cp-on-prem.yaml)
+#######################################
+function _set_cp_jdbc_driver() {
+  local _recipe="${1}" _suffix _source
+  [[ -f "${_recipe}" ]] || return 0
+  # Override-only: an input is written when it is set AND non-empty, and nothing else is
+  # touched. A run that names no driver leaves the recipe exactly as generated, which also
+  # makes it harmless when this script (fetched from raw main) is run against recipes from
+  # an older published chart that has no GUI_CP_JDBC_DRIVER_* keys at all.
+  for _suffix in IMAGE_NAME IMAGE_TAG PVC_CLAIM; do
+    _source="GUI_TP_JDBC_DRIVER_${_suffix}"
+    if [[ -n "${!_source:-}" ]]; then
+      # strenv, not env: a tag such as 23.5 must stay a string, not become a float.
+      _JDBC_KEY="GUI_CP_JDBC_DRIVER_${_suffix}" _JDBC_VALUE="${!_source}" \
+        yq eval -i '(.meta.guiEnv[strenv(_JDBC_KEY)] = strenv(_JDBC_VALUE))' "${_recipe}" || return 1
+    fi
+  done
+}
+
 # This script will generate the recipe for deploying TP on-prem
 function adjust_recipes() {
   local choice="${1:-""}"
@@ -49,6 +76,25 @@ function adjust_recipes() {
   esac
   # yq env() ABORTS when the variable is unset, so this default is required, not cosmetic.
   export GUI_TP_ORACLE_PASSWORD=${GUI_TP_ORACLE_PASSWORD:-"oracle"}
+  # Oracle version: one choice drives both recipes for the same reason the engine does. It
+  # selects the image AND the SID/PDB names the database boots with, and the CP connects to
+  # the PDB by name, so the two recipes must be given the same version.
+  export GUI_TP_ORACLE_VERSION=${GUI_TP_ORACLE_VERSION:-"19c"}
+  # The default above is unconditional because yq env() aborts on an unset variable, but
+  # only an oracle run consumes the value, so only an oracle run may reject it. Validating
+  # it on a postgres run would fail an install over a setting that install never reads.
+  if [[ "${GUI_TP_DB_ENGINE}" == "oracle" ]]; then
+    case "${GUI_TP_ORACLE_VERSION}" in
+      19c|23ai) ;;
+      *)
+        echo "ERROR: GUI_TP_ORACLE_VERSION must be 19c or 23ai, got: ${GUI_TP_ORACLE_VERSION}"
+        exit 1
+        ;;
+    esac
+  fi
+  # JDBC driver for tibco-cp-base (GUI_TP_JDBC_DRIVER_IMAGE_NAME/_IMAGE_TAG/_PVC_CLAIM): no
+  # default and no validation here. Each arm hands whatever is set to _set_cp_jdbc_driver, and
+  # the CP recipe's own guard refuses an oracle install that ends up with no complete driver.
   # GUI_TP_INSTALL_ORACLE was replaced by GUI_TP_DB_ENGINE. Refuse it rather than
   # silently ignoring it and installing no Oracle.
   case "${GUI_TP_INSTALL_ORACLE:-}" in
@@ -86,6 +132,7 @@ function adjust_recipes() {
           yq eval -i '(.meta.guiEnv.GUI_TP_INSTALL_PROVISIONER_UI = false)' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_TP_DB_ENGINE = env(GUI_TP_DB_ENGINE))' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_TP_ORACLE_PASSWORD = strenv(GUI_TP_ORACLE_PASSWORD))' "$_recipe_file_name"
+          yq eval -i '(.meta.guiEnv.GUI_TP_ORACLE_VERSION = strenv(GUI_TP_ORACLE_VERSION))' "$_recipe_file_name"
         fi
 
         _recipe_file_name="02-tp-cp-on-prem.yaml"
@@ -93,6 +140,8 @@ function adjust_recipes() {
           yq eval -i '(.meta.guiEnv.GUI_CP_STORAGE_CLASS = "nfs")' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_CP_DB_ENGINE = env(GUI_TP_DB_ENGINE))' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_CP_ORACLE_DB_PASSWORD = strenv(GUI_TP_ORACLE_PASSWORD))' "$_recipe_file_name"
+          yq eval -i '(.meta.guiEnv.GUI_CP_ORACLE_VERSION = strenv(GUI_TP_ORACLE_VERSION))' "$_recipe_file_name"
+          _set_cp_jdbc_driver "$_recipe_file_name" || exit 1
         fi
 
         _recipe_file_name="04-tp-adjust-resource.yaml"
@@ -129,6 +178,7 @@ function adjust_recipes() {
           yq eval -i '(.meta.guiEnv.GUI_TP_INSTALL_PROVISIONER_UI = false)' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_TP_DB_ENGINE = env(GUI_TP_DB_ENGINE))' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_TP_ORACLE_PASSWORD = strenv(GUI_TP_ORACLE_PASSWORD))' "$_recipe_file_name"
+          yq eval -i '(.meta.guiEnv.GUI_TP_ORACLE_VERSION = strenv(GUI_TP_ORACLE_VERSION))' "$_recipe_file_name"
         fi
 
         _recipe_file_name="02-tp-cp-on-prem.yaml"
@@ -136,6 +186,8 @@ function adjust_recipes() {
           yq eval -i '(.meta.guiEnv.GUI_CP_STORAGE_CLASS = "nfs")' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_CP_DB_ENGINE = env(GUI_TP_DB_ENGINE))' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_CP_ORACLE_DB_PASSWORD = strenv(GUI_TP_ORACLE_PASSWORD))' "$_recipe_file_name"
+          yq eval -i '(.meta.guiEnv.GUI_CP_ORACLE_VERSION = strenv(GUI_TP_ORACLE_VERSION))' "$_recipe_file_name"
+          _set_cp_jdbc_driver "$_recipe_file_name" || exit 1
         fi
 
         _recipe_file_name="04-tp-adjust-resource.yaml"
@@ -170,6 +222,7 @@ function adjust_recipes() {
           yq eval -i '(.meta.guiEnv.GUI_TP_INSTALL_PROVISIONER_UI = false)' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_TP_DB_ENGINE = env(GUI_TP_DB_ENGINE))' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_TP_ORACLE_PASSWORD = strenv(GUI_TP_ORACLE_PASSWORD))' "$_recipe_file_name"
+          yq eval -i '(.meta.guiEnv.GUI_TP_ORACLE_VERSION = strenv(GUI_TP_ORACLE_VERSION))' "$_recipe_file_name"
         fi
 
         _recipe_file_name="02-tp-cp-on-prem.yaml"
@@ -177,6 +230,8 @@ function adjust_recipes() {
           yq eval -i '(.meta.guiEnv.GUI_CP_STORAGE_CLASS = "hostpath")' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_CP_DB_ENGINE = env(GUI_TP_DB_ENGINE))' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_CP_ORACLE_DB_PASSWORD = strenv(GUI_TP_ORACLE_PASSWORD))' "$_recipe_file_name"
+          yq eval -i '(.meta.guiEnv.GUI_CP_ORACLE_VERSION = strenv(GUI_TP_ORACLE_VERSION))' "$_recipe_file_name"
+          _set_cp_jdbc_driver "$_recipe_file_name" || exit 1
         fi
 
         _recipe_file_name="04-tp-adjust-resource.yaml"
@@ -215,6 +270,7 @@ function adjust_recipes() {
           yq eval -i '(.meta.guiEnv.GUI_TP_INSTALL_PROVISIONER_UI = false)' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_TP_DB_ENGINE = env(GUI_TP_DB_ENGINE))' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_TP_ORACLE_PASSWORD = strenv(GUI_TP_ORACLE_PASSWORD))' "$_recipe_file_name"
+          yq eval -i '(.meta.guiEnv.GUI_TP_ORACLE_VERSION = strenv(GUI_TP_ORACLE_VERSION))' "$_recipe_file_name"
         fi
 
         _recipe_file_name="02-tp-cp-on-prem.yaml"
@@ -222,6 +278,8 @@ function adjust_recipes() {
           yq eval -i '(.meta.guiEnv.GUI_CP_STORAGE_CLASS = "standard")' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_CP_DB_ENGINE = env(GUI_TP_DB_ENGINE))' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_CP_ORACLE_DB_PASSWORD = strenv(GUI_TP_ORACLE_PASSWORD))' "$_recipe_file_name"
+          yq eval -i '(.meta.guiEnv.GUI_CP_ORACLE_VERSION = strenv(GUI_TP_ORACLE_VERSION))' "$_recipe_file_name"
+          _set_cp_jdbc_driver "$_recipe_file_name" || exit 1
         fi
 
         _recipe_file_name="04-tp-adjust-resource.yaml"
@@ -256,6 +314,7 @@ function adjust_recipes() {
           yq eval -i '(.meta.guiEnv.GUI_TP_INSTALL_PROVISIONER_UI = false)' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_TP_DB_ENGINE = env(GUI_TP_DB_ENGINE))' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_TP_ORACLE_PASSWORD = strenv(GUI_TP_ORACLE_PASSWORD))' "$_recipe_file_name"
+          yq eval -i '(.meta.guiEnv.GUI_TP_ORACLE_VERSION = strenv(GUI_TP_ORACLE_VERSION))' "$_recipe_file_name"
         fi
 
         _recipe_file_name="02-tp-cp-on-prem.yaml"
@@ -263,6 +322,8 @@ function adjust_recipes() {
           yq eval -i '(.meta.guiEnv.GUI_CP_STORAGE_CLASS = "nfs")' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_CP_DB_ENGINE = env(GUI_TP_DB_ENGINE))' "$_recipe_file_name"
           yq eval -i '(.meta.guiEnv.GUI_CP_ORACLE_DB_PASSWORD = strenv(GUI_TP_ORACLE_PASSWORD))' "$_recipe_file_name"
+          yq eval -i '(.meta.guiEnv.GUI_CP_ORACLE_VERSION = strenv(GUI_TP_ORACLE_VERSION))' "$_recipe_file_name"
+          _set_cp_jdbc_driver "$_recipe_file_name" || exit 1
         fi
 
         _recipe_file_name="04-tp-adjust-resource.yaml"
@@ -295,6 +356,18 @@ function adjust_recipes() {
         ;;
     esac
   done
+
+  # PCP-26244, opt-in: generate the CP DB superuser password in-cluster. Like the DB engine above it
+  # must be written into BOTH the infra (01) and the CP (02) recipe: the pipeline exports each
+  # recipe's own guiEnv, so an exported variable alone would be a silent no-op. Only "true" writes
+  # anything; unset or false leaves the recipes exactly as before.
+  if [[ "${GUI_TP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER:-false}" == "true" ]]; then
+    for _recipe_file_name in 01-tp-on-prem.yaml 02-tp-cp-on-prem.yaml; do
+      if [[ -f "${_recipe_file_name}" ]]; then
+        yq eval -i '(.meta.guiEnv.GUI_TP_DB_GENERATE_SUPERUSER_PASSWORD_IN_CLUSTER = true)' "${_recipe_file_name}"
+      fi
+    done
+  fi
 }
 
 # main function

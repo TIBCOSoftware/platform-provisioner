@@ -69,6 +69,7 @@ groups:
     > Oracle schema management requires a tibco-cp-base whose core-cp-scripts image carries
     > an Oracle client. On an older chart, turn off "CP Manage DB Schema" and populate the
     > schema out of band.
+    > On `oracle`, tibco-cp-base also needs an Oracle JDBC driver: a driver image or a PVC claim.
     ---
 - title: "CP E-mail"
   index: 9
@@ -255,12 +256,44 @@ options:
   dataSourceUrl: "/cic2-ws/v1/helm-chart-version?chartName=tibco-cp-mft"
   reference: "meta.guiEnv.GUI_CP_PLATFORM_MFT_VERSION"
   description: "The version of CP platform MFT. Use ^1.0.0 for latest"
+- name: "tibco-cp-bpm version"
+  groupIndex: 5
+  type: string
+  guiType: autocomplete
+  dataSourceUrl: "/cic2-ws/v1/helm-chart-version?chartName=tibco-cp-bpm"
+  reference: "meta.guiEnv.GUI_CP_PLATFORM_BPM_VERSION"
+  description: "The version of CP platform BPM. Use ^1.0.0 for latest"
 - name: "CP instance ID"
   groupIndex: 5
   type: string
   guiType: input
   reference: "meta.guiEnv.GUI_CP_INSTANCE_ID"
   description: "The CP instance ID"
+- name: "CP audit store"
+  groupIndex: 5
+  type: string
+  labels:
+    - "elasticsearch"
+    - "quickwit"
+  values:
+    - "elasticsearch"
+    - "quickwit"
+  guiType: radio
+  reference: "meta.guiEnv.GUI_CP_AUDIT_STORE"
+  description: |
+    Where the Control Plane keeps its audit history. `elasticsearch` (default) changes nothing.
+    `quickwit` points the CP at the in-cluster Quickwit that the o11y pipeline installs (select
+    `quickwit` there too; it runs before the CP). Needs a tibco-cp-base version that supports
+    `global.external.auditserver.mode` and routes the otel-collector by mode (PCP-22491). Keep
+    "Enable CP log" on: it also turns on the CP otel-collector, which writes the audit events to
+    Quickwit, so with it off no audit history is written. The CP service logs still go to the
+    Elasticsearch/OpenSearch logserver, which stays required.
+- name: "Quickwit namespace"
+  groupIndex: 5
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_TP_QUICKWIT_NAMESPACE"
+  description: "Namespace of cp-config-quickwit (o11y pipeline). Only used with the quickwit audit store."
 - name: "CP namespace"
   groupIndex: 5
   type: string
@@ -290,7 +323,7 @@ options:
   type: boolean
   guiType: checkbox
   reference: "meta.guiEnv.GUI_CP_LOG_ENABLE"
-  description: "Enable CP log."
+  description: "Enable CP log. Also turns on the CP otel-collector, which the quickwit audit store needs."
 - name: "Enable CP network policies"
   groupIndex: 5
   type: boolean
@@ -463,11 +496,29 @@ options:
   description: |
     The database engine the Control Plane connects to. Must match the engine selected in
     the on-prem base pipeline. When set to `oracle`, the Control Plane's own connection uses
-    the in-cluster Oracle service (`oracle.tibco-ext.svc.cluster.local`, port 1521, PDB
-    `FREEPDB1`, user `system`) instead of the fields below.
+    the in-cluster Oracle service (`oracle.tibco-ext.svc.cluster.local`, port 1521, the PDB
+    of the selected Oracle version, user `system`) instead of the fields below.
     The fields below keep describing the PostgreSQL pod on BOTH engines, because Keycloak
     and langfuse still use PostgreSQL whatever the Control Plane uses - so leave them
     pointing at PostgreSQL, do not repoint them at Oracle.
+- name: "CP Oracle version"
+  groupIndex: 8
+  type: string
+  labels:
+    - "19c"
+    - "23ai"
+  values:
+    - "19c"
+    - "23ai"
+  guiType: radio
+  reference: "meta.guiEnv.GUI_CP_ORACLE_VERSION"
+  description: |
+    Only used when the DB engine is `oracle`. Must match the Oracle version selected in the
+    on-prem base pipeline: it decides the PDB name the Control Plane connects to, and the
+    two pipelines do not share state. A PDB the database never created is a hard connect
+    failure, not a fallback. `GUI_CP_ORACLE_DB_NAME` is recipe-only and normally left empty
+    so it follows this choice; an older recipe that still carries the other version's PDB
+    is refused up front rather than installed against a database it cannot reach.
 - name: "CP DB driver"
   groupIndex: 8
   type: string
@@ -500,6 +551,30 @@ options:
     on-prem base pipeline ("Oracle password"), otherwise the Control Plane cannot
     authenticate and the install stalls until the chart timeout. Leave as-is if you did
     not change it there.
+- name: "CP JDBC driver image name"
+  groupIndex: 8
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_CP_JDBC_DRIVER_IMAGE_NAME"
+  description: |
+    Oracle only. Image carrying the Oracle JDBC jars under `/drivers/`, e.g.
+    `tp-idm-oracle-jdbc`, pulled from the CP container registry. Needs Kubernetes >= 1.35
+    or the ImageVolume feature gate. Set the tag too. Ignored when a PVC claim is set.
+- name: "CP JDBC driver image tag"
+  groupIndex: 8
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_CP_JDBC_DRIVER_IMAGE_TAG"
+  description: |
+    Oracle only. Tag of the JDBC driver image above, e.g. `23.5.0.24.07`.
+- name: "CP JDBC driver PVC claim"
+  groupIndex: 8
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_CP_JDBC_DRIVER_PVC_CLAIM"
+  description: |
+    Oracle only. Existing PVC holding the Oracle JDBC jars, mounted read-only. Works on any
+    Kubernetes version. Wins over the driver image when both are set.
 - name: "CP DB host"
   groupIndex: 8
   type: string
@@ -535,8 +610,8 @@ options:
   guiType: input
   reference: "meta.guiEnv.GUI_CP_DB_NAME"
   description: |
-    The Database name. When the DB engine is oracle the Control Plane uses the `FREEPDB1`
-    PDB instead; this stays the PostgreSQL database name.
+    The Database name. When the DB engine is oracle the Control Plane uses the PDB of the
+    selected Oracle version instead; this stays the PostgreSQL database name.
 - name: "CP DB secret name"
   groupIndex: 8
   type: string
@@ -586,6 +661,14 @@ options:
   guiType: checkbox
   reference: "meta.guiEnv.GUI_CP_DB_DELETE_ON_UNINSTALL"
   description: "Delete the DB on uninstall"
+- name: "CP rerun DB schema upgrade"
+  groupIndex: 8
+  type: boolean
+  guiType: checkbox
+  reference: "meta.guiEnv.GUI_CP_RERUN_UPGRADE"
+  description: |
+    When set to true, forces re-execution of the current schema version's up.sql even if the DB
+    is already at that version. Useful to re-apply a migration without bumping the schema version.
 
 # groupIndex: 9 CP email
 - name: "CP mail from and replyTo email"
@@ -657,14 +740,9 @@ options:
     The Graph skip sent folder. The default value is false.
 
 # group: 10 CP AI MCP Servers
-- name: "Enable AI Agent Config"
-  groupIndex: 10
-  type: boolean
-  guiType: checkbox
-  reference: "meta.guiEnv.GUI_CP_ENABLE_AI_AGENT_CONFIG"
-  description: |
-    Enable/Disable AI Agent config on tp-cp-web-server. When enabled, the
-    tibco-cp-base chart renders AI_AGENT_CONFIG via cpwebserver.aiAgent.enabled.
+# AI Agent config (cpwebserver.aiAgent.enabled) and MCP Hub (cpwebserver.mcpHub.enabled) have no
+# toggle of their own: the recipe derives them from "Install tibco-cp-ai-agent" and
+# "Install tibco-cp-mcp-hub" (group 11). The add-on specific options sit under those toggles.
 - name: "Enable CP MCP Server"
   groupIndex: 10
   type: boolean
@@ -679,34 +757,106 @@ options:
   reference: "meta.guiEnv.GUI_TP_AI_ENABLE_O11Y_MCP_SERVER"
   description: |
     Enable/Disable CP o11y MCP server.
-- name: "Enable CP MCP BW"
+
+# PCP-24947 - MCP Hub feature gates. All default OFF, matching the chart, so leaving
+# them alone deploys exactly what a recipe deployed before these fields existed.
+- name: "MCP Hub: standalone gateway"
   groupIndex: 10
   type: boolean
   guiType: checkbox
-  reference: "meta.guiEnv.GUI_TP_AI_ENABLE_BW_MCP_SERVER"
+  reference: "meta.guiEnv.GUI_CP_MCP_HUB_ENABLE_STANDALONE_GATEWAY"
   description: |
-    Enable/Disable CP BW MCP server.
-- name: "Enable CP MCP FLOGO"
+    MCPHUB_ENABLE_STANDALONE_GATEWAY - master gate for the non-DataPlane registration cards.
+    In CP mode, OFF leaves only the auto-provision card.
+- name: "MCP Hub: engine-driver dispatch"
   groupIndex: 10
   type: boolean
   guiType: checkbox
-  reference: "meta.guiEnv.GUI_TP_AI_ENABLE_FLOGO_MCP_SERVER"
+  reference: "meta.guiEnv.GUI_CP_MCP_HUB_ENABLE_ENGINE_DRIVER_DISPATCH"
   description: |
-    Enable/Disable CP FLOGO MCP server.
-- name: "Enable MCP Hub"
+    MCPHUB_ENABLE_ENGINE_DRIVER_DISPATCH - sync push / diff / refresh / pull dispatch through the
+    Hub's engine-driver registry. Runtime gate enforced by the backend (not a UI flag).
+- name: "MCP Hub: virtual-server gateway tokens"
   groupIndex: 10
   type: boolean
   guiType: checkbox
-  reference: "meta.guiEnv.GUI_TP_AI_ENABLE_MCP_HUB"
+  reference: "meta.guiEnv.GUI_CP_MCP_HUB_ENABLE_VS_GATEWAY_TOKENS"
   description: |
-    Enable/Disable MCP Hub in CP base.
-- name: "MCP Hub Persistence"
+    MCPHUB_ENABLE_VS_GATEWAY_TOKENS - lets an External-IdP virtual server admit gateway-issued
+    tokens (allowGatewayTokens) and the Hub's client tokens. Runtime gate enforced by the backend.
+- name: "MCP Hub: connect a running gateway"
   groupIndex: 10
   type: boolean
   guiType: checkbox
-  reference: "meta.guiEnv.GUI_CP_MCP_HUB_PERSISTENCE"
+  reference: "meta.guiEnv.GUI_CP_MCP_HUB_ENABLE_CONNECT_GATEWAY"
   description: |
-    Persist MCP Hub SQLite database using a PVC (uses CP storage class). Data survives pod restarts.
+    MCPHUB_ENABLE_CONNECT_GATEWAY - bring back the register-by-URL card. Default OFF because
+    that path is not supported for now.
+- name: "MCP Hub: dial-home enabled"
+  groupIndex: 10
+  type: boolean
+  guiType: checkbox
+  reference: "meta.guiEnv.GUI_CP_MCP_HUB_DIALHOME_ENABLED"
+  description: |
+    MCPHUB_DIALHOME_ENABLED - the "Manual Helm install" deployment card.
+    NOT SUFFICIENT ON ITS OWN: the card appears only when the dial-home hub URL below is
+    also set, so turning this on alone still gives you ONE deployment card, not two.
+- name: "MCP Hub: dial-home hub URL"
+  groupIndex: 10
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_CP_MCP_HUB_DIALHOME_HUB_URL"
+  description: |
+    MCPHUB_DIALHOME_HUB_URL - external WSS endpoint the customer's gateway dials, e.g.
+    wss://CP_HOST/cp/mcp-hub/api/mcp-hub/dialhome/ws. Required for the card to appear.
+    Leave EMPTY to keep it hidden - do not put "false" here, a non-empty string is truthy.
+- name: "MCP Hub: dial-home gateway chart repo"
+  groupIndex: 10
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_CP_MCP_HUB_DIALHOME_GATEWAY_CHART_REPO"
+  description: |
+    MCPHUB_DIALHOME_GATEWAY_CHART_REPO - helm repo the rendered customer command fetches the
+    gateway chart from. Needed for the card to render a command rather than an operator note.
+- name: "MCP Hub: dial-home gateway chart version"
+  groupIndex: 10
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_CP_MCP_HUB_DIALHOME_GATEWAY_CHART_VERSION"
+  description: |
+    MCPHUB_DIALHOME_GATEWAY_CHART_VERSION - version of the gateway chart in that repo.
+- name: "MCP Hub: dial-home agent image tag"
+  groupIndex: 10
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_CP_MCP_HUB_DIALHOME_AGENT_IMAGE_TAG"
+  description: |
+    MCPHUB_DIALHOME_AGENT_IMAGE_TAG - dial-home agent image tag pinned into the rendered command.
+- name: "MCP Hub: dial-home agent image pull secret"
+  groupIndex: 10
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_CP_MCP_HUB_DIALHOME_AGENT_IMAGE_PULL_SECRET"
+  description: |
+    MCPHUB_DIALHOME_AGENT_IMAGE_PULL_SECRET - name of a pre-created pull secret in the
+    customer's cluster. Optional; the rendered command explains how to create one.
+- name: "MCP Hub: dial-home registry URL"
+  groupIndex: 10
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_CP_MCP_HUB_DIALHOME_CONTAINER_REGISTRY_URL"
+  description: |
+    MCPHUB_DIALHOME_CONTAINER_REGISTRY_URL - override the registry host the rendered command
+    pulls gateway images from. Empty falls back to this CP's own container registry.
+- name: "MCP Hub: dial-home registry repository"
+  groupIndex: 10
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_CP_MCP_HUB_DIALHOME_CONTAINER_REGISTRY_REPOSITORY"
+  description: |
+    MCPHUB_DIALHOME_CONTAINER_REGISTRY_REPOSITORY - override the registry repository/namespace.
+    Empty falls back to this CP's own. This one is LINE-DEPENDENT: alpha gateway images live in
+    the dev repository while the gateway chart's own default names the prod one.
 
 # groupIndex: 11 Flow control
 - name: "Validate Cluster Resource"
@@ -746,13 +896,31 @@ options:
   type: boolean
   guiType: checkbox
   reference: "meta.guiEnv.GUI_CP_INSTALL_PLATFORM_INTEGRATION_BW"
+  enableOtherFieldsWhenSet: ["meta.guiEnv.GUI_TP_AI_ENABLE_BW_MCP_SERVER"]
   description: "Install platform integration bw"
+- name: "Enable CP MCP BW"
+  groupIndex: 11
+  type: boolean
+  guiType: checkbox
+  reference: "meta.guiEnv.GUI_TP_AI_ENABLE_BW_MCP_SERVER"
+  description: |
+    Enable/Disable CP BW MCP server (tibco-cp-bw bw-webserver.bwmcpserver).
+    Only applies when tibco-cp-bw is installed.
 - name: "Install tibco-cp-flogo"
   groupIndex: 11
   type: boolean
   guiType: checkbox
   reference: "meta.guiEnv.GUI_CP_INSTALL_PLATFORM_INTEGRATION_FLOGO"
+  enableOtherFieldsWhenSet: ["meta.guiEnv.GUI_TP_AI_ENABLE_FLOGO_MCP_SERVER"]
   description: "Install platform integration flogo"
+- name: "Enable CP MCP FLOGO"
+  groupIndex: 11
+  type: boolean
+  guiType: checkbox
+  reference: "meta.guiEnv.GUI_TP_AI_ENABLE_FLOGO_MCP_SERVER"
+  description: |
+    Enable/Disable CP FLOGO MCP server (tibco-cp-flogo flogo-webserver.mcpserver).
+    Only applies when tibco-cp-flogo is installed.
 - name: "Install tibco-cp-devhub"
   groupIndex: 11
   type: boolean
@@ -788,19 +956,38 @@ options:
   type: boolean
   guiType: checkbox
   reference: "meta.guiEnv.GUI_CP_INSTALL_PLATFORM_AI_AGENT"
-  description: "Install platform AI agent"
+  description: |
+    Install platform AI agent. Also turns on AI Agent config on tp-cp-web-server
+    (tibco-cp-base cpwebserver.aiAgent.enabled / AI_AGENT_CONFIG).
 - name: "Install tibco-cp-mcp-hub"
   groupIndex: 11
   type: boolean
   guiType: checkbox
   reference: "meta.guiEnv.GUI_CP_INSTALL_PLATFORM_MCP_HUB"
-  description: "Install platform MCP hub"
+  enableOtherFieldsWhenSet: ["meta.guiEnv.GUI_CP_MCP_HUB_PERSISTENCE"]
+  description: |
+    Install platform MCP hub. Also turns on MCP Hub in tp-cp-web-server
+    (tibco-cp-base cpwebserver.mcpHub.enabled / CP_MCP_HUB_ENABLED).
+- name: "MCP Hub Persistence"
+  groupIndex: 11
+  type: boolean
+  guiType: checkbox
+  reference: "meta.guiEnv.GUI_CP_MCP_HUB_PERSISTENCE"
+  description: |
+    Persist MCP Hub SQLite database using a PVC (uses CP storage class). Data survives pod restarts.
+    Only applies when tibco-cp-mcp-hub is installed.
 - name: "Install tibco-cp-mft"
   groupIndex: 11
   type: boolean
   guiType: checkbox
   reference: "meta.guiEnv.GUI_CP_INSTALL_PLATFORM_MFT"
   description: "Install platform MFT"
+- name: "Install tibco-cp-bpm"
+  groupIndex: 11
+  type: boolean
+  guiType: checkbox
+  reference: "meta.guiEnv.GUI_CP_INSTALL_PLATFORM_BPM"
+  description: "Install platform BPM"
 - name: "Install Keycloak IdP"
   groupIndex: 11
   type: boolean

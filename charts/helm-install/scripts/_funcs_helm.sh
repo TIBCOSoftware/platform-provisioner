@@ -63,10 +63,70 @@ function pull_helm_chart() {
     fi
   fi
 
-  if ! eval "${_cmd}"; then
-    common::err "${HELM_COMMAND_LINE} pull error"
-    return 1
-  fi
+  helm_pull_with_retry "${_cmd}"
+}
+
+# helm_pull_with_retry runs a `helm pull` command with a bounded retry.
+#
+# The chart repo stalls intermittently. Observed four times in two days against the TIBCO JFrog
+# repo, each time as:
+#
+#   Error: looks like "<repo>" is not a valid chart repository or cannot be reached:
+#   context deadline exceeded (Client.Timeout or context cancellation while reading body)
+#
+# The connection is made and the response body stalls. It is not chart-specific -- those four runs
+# died on four different charts, at four different points of the install -- so whatever pull is in
+# flight when the repo stalls is the one that fails, and with no retry here it discarded a deploy
+# that takes 45-50 minutes. One of them had 11 of ~33 releases installed already.
+#
+# ⚠️ A timeout and an auth failure must NOT be treated alike. Retrying a bad credential just turns
+# an instant, clear error into minutes of silence followed by a misleading one. So: retry the
+# transient cases, and fail FAST on the ones that cannot improve by being repeated --
+# 401/403 (credentials) and 404 (the chart or version genuinely is not there; a published version
+# can be missing from the repo while still being listed in index.yaml).
+#
+# ⚠️ Probing the repo by hand before retrying does NOT prove the next attempt will work. A probe
+# returning `401` in 0.1s only shows the repo is reachable at that instant; a rebuild launched off
+# exactly such a probe failed nine minutes later with the same timeout. The probe rules a dead repo
+# out, it does not rule a healthy run in -- which is why this retry has to live in the code path.
+function helm_pull_with_retry() {
+  local _pull_cmd=${1}
+  local _attempt=1
+  local _max_attempts=${PIPELINE_HELM_PULL_MAX_ATTEMPTS:-3}
+  local _delay=${PIPELINE_HELM_PULL_RETRY_DELAY:-10}
+  local _out=""
+  local _res=0
+
+  while true; do
+    _out=$(eval "${_pull_cmd}" 2>&1)
+    _res=$?
+    if [ ${_res} -eq 0 ]; then
+      [[ -n "${_out}" ]] && printf '%s\n' "${_out}"
+      return 0
+    fi
+
+    # Always surface what helm actually said; a retry must never hide the real error.
+    printf '%s\n' "${_out}" >&2
+
+    if echo "${_out}" | grep -qiE '401 Unauthorized|403 Forbidden|unauthorized|forbidden'; then
+      common::err "${HELM_COMMAND_LINE} pull error: authentication/authorization failure -- not retrying"
+      return ${_res}
+    fi
+    if echo "${_out}" | grep -qiE '404 Not Found|chart .* not found|no chart (name|version) found'; then
+      common::err "${HELM_COMMAND_LINE} pull error: chart or version not found -- not retrying"
+      return ${_res}
+    fi
+
+    if [ ${_attempt} -ge "${_max_attempts}" ]; then
+      common::err "${HELM_COMMAND_LINE} pull error: still failing after ${_max_attempts} attempts"
+      return ${_res}
+    fi
+
+    common::info "helm pull failed (attempt ${_attempt}/${_max_attempts}); retrying in ${_delay}s..."
+    sleep "${_delay}"
+    _attempt=$((_attempt + 1))
+    _delay=$((_delay * 2))
+  done
 }
 
 # ecr_login login to a given ECR

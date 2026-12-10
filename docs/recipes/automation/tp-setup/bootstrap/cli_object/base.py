@@ -210,7 +210,7 @@ class TibcopBase:
             f.write(script_content)
         return Helper.run_shell_file(file_path)
 
-    def run_command(self, command, custom_env_dict=None, verbose=True):
+    def run_command(self, command, custom_env_dict=None, verbose=True, timeout=None):
         """
         Execute a shell command with proper environment setup.
 
@@ -222,9 +222,11 @@ class TibcopBase:
             custom_env_dict: Optional additional environment variables
                            to merge for this specific command
             verbose: Whether to print command and output (default: True)
+            timeout: Optional seconds after which the command is killed and treated
+                     as failed (default: None = wait as long as it takes)
 
         Returns:
-            Command stdout as string (stripped), or None if command failed
+            Command stdout as string (stripped), or None if command failed or timed out
         """
         # Build environment variables: system env + custom env + command-specific env
         env_vars = {
@@ -276,13 +278,21 @@ class TibcopBase:
         if not argv:
             return None
 
-        result = subprocess.run(
-            argv,
-            shell=False,
-            capture_output=True,
-            text=True,
-            env=env_vars
-        )
+        try:
+            result = subprocess.run(
+                argv,
+                shell=False,
+                capture_output=True,
+                text=True,
+                env=env_vars,
+                timeout=timeout
+            )
+        except subprocess.TimeoutExpired:
+            # Same contract as a failed command, so callers' retry/poll loops treat a
+            # hung call like any other failed attempt.
+            # argv[:2] names the command without echoing arguments that may carry tokens.
+            print(f"Command '{' '.join(argv[:2])}' timed out after {timeout:.1f}s and was killed")
+            return None
 
         if result.returncode != 0:
             stderr_output = result.stderr.strip() if result.stderr else ""

@@ -420,3 +420,115 @@ cluster:
   run helm-install::process_chart "${chart_content}"
   [ "$status" -ne 0 ]
 }
+
+# ============================================================================
+# helm_pull_with_retry  (PCP: transient chart-repo stall)
+#
+# The chart repo stalls intermittently -- observed four times in two days, on four DIFFERENT
+# charts, each killing a 45-50 minute deploy outright because the pull had no retry. These tests
+# pin both halves of the policy: retry what can improve, fail FAST on what cannot. Retrying a bad
+# credential is strictly worse than failing on it -- it converts an instant, clear error into
+# minutes of silence and then a misleading one.
+#
+# Attempts are counted in a file rather than a variable: the command under test is run through
+# `eval` inside a subshell, so a variable increment would not survive back to the test.
+# PIPELINE_HELM_PULL_RETRY_DELAY=0 keeps the suite fast without mocking sleep.
+# ============================================================================
+
+# fake_pull <counter-file> <output> <exit-code-after-first> [<exit-code-first>]
+# writes a script that records each invocation and exits with the given code
+_make_fake_pull() {
+  local _script="${TEST_TEMP_DIR}/fake_pull.sh"
+  cat > "${_script}" <<EOS
+#!/usr/bin/env bash
+echo "x" >> "${TEST_TEMP_DIR}/attempts"
+echo "\$FAKE_OUT"
+exit \$FAKE_RC
+EOS
+  chmod +x "${_script}"
+  : > "${TEST_TEMP_DIR}/attempts"
+  echo "${_script}"
+}
+
+_attempts() { grep -c . "${TEST_TEMP_DIR}/attempts" 2>/dev/null || echo 0; }
+
+@test "helm_pull_with_retry succeeds on the first attempt without retrying" {
+  local f; f=$(_make_fake_pull)
+  export FAKE_OUT="Pulled: chart" FAKE_RC=0
+  export PIPELINE_HELM_PULL_RETRY_DELAY=0
+  run helm_pull_with_retry "${f}"
+  [ "$status" -eq 0 ]
+  [ "$(_attempts)" -eq 1 ]
+}
+
+@test "helm_pull_with_retry retries a context-deadline timeout and succeeds" {
+  local f="${TEST_TEMP_DIR}/flaky.sh"
+  cat > "${f}" <<EOS
+#!/usr/bin/env bash
+echo "x" >> "${TEST_TEMP_DIR}/attempts"
+if [ "\$(grep -c . "${TEST_TEMP_DIR}/attempts")" -lt 2 ]; then
+  echo "Error: looks like \"https://repo\" is not a valid chart repository or cannot be reached: context deadline exceeded"
+  exit 1
+fi
+echo "Pulled: chart"
+EOS
+  chmod +x "${f}"; : > "${TEST_TEMP_DIR}/attempts"
+  export PIPELINE_HELM_PULL_RETRY_DELAY=0
+  run helm_pull_with_retry "${f}"
+  [ "$status" -eq 0 ]
+  [ "$(_attempts)" -eq 2 ]
+}
+
+@test "helm_pull_with_retry gives up after max attempts on a persistent timeout" {
+  local f; f=$(_make_fake_pull)
+  export FAKE_OUT="context deadline exceeded (Client.Timeout or context cancellation while reading body)" FAKE_RC=1
+  export PIPELINE_HELM_PULL_RETRY_DELAY=0 PIPELINE_HELM_PULL_MAX_ATTEMPTS=3
+  run helm_pull_with_retry "${f}"
+  [ "$status" -ne 0 ]
+  [ "$(_attempts)" -eq 3 ]
+  [[ "$output" == *"still failing after 3 attempts"* ]]
+}
+
+@test "helm_pull_with_retry FAILS FAST on 401, without retrying" {
+  local f; f=$(_make_fake_pull)
+  export FAKE_OUT="Error: failed to fetch https://repo/index.yaml : 401 Unauthorized" FAKE_RC=1
+  export PIPELINE_HELM_PULL_RETRY_DELAY=0
+  run helm_pull_with_retry "${f}"
+  [ "$status" -ne 0 ]
+  [ "$(_attempts)" -eq 1 ]
+  [[ "$output" == *"authentication/authorization failure"* ]]
+}
+
+@test "helm_pull_with_retry FAILS FAST on 403, without retrying" {
+  local f; f=$(_make_fake_pull)
+  export FAKE_OUT="Error: 403 Forbidden" FAKE_RC=1
+  export PIPELINE_HELM_PULL_RETRY_DELAY=0
+  run helm_pull_with_retry "${f}"
+  [ "$status" -ne 0 ]
+  [ "$(_attempts)" -eq 1 ]
+}
+
+@test "helm_pull_with_retry FAILS FAST when the chart or version is not found" {
+  local f; f=$(_make_fake_pull)
+  export FAKE_OUT="Error: chart \"tibco-cp-bw\" version \"9.9.9\" not found in https://repo repository" FAKE_RC=1
+  export PIPELINE_HELM_PULL_RETRY_DELAY=0
+  run helm_pull_with_retry "${f}"
+  [ "$status" -ne 0 ]
+  [ "$(_attempts)" -eq 1 ]
+  [[ "$output" == *"not found -- not retrying"* ]]
+}
+
+@test "helm_pull_with_retry always surfaces what helm actually said" {
+  local f; f=$(_make_fake_pull)
+  export FAKE_OUT="Error: 401 Unauthorized" FAKE_RC=1
+  export PIPELINE_HELM_PULL_RETRY_DELAY=0
+  run helm_pull_with_retry "${f}"
+  # a retry wrapper that swallows the real error is worse than no wrapper
+  [[ "$output" == *"401 Unauthorized"* ]]
+}
+
+@test "pull_helm_chart actually routes through helm_pull_with_retry" {
+  # guards against the wrapper being added and then bypassed by a later edit
+  run grep -q 'helm_pull_with_retry "${_cmd}"' "${CHARTS_DIR}/helm-install/scripts/_funcs_helm.sh"
+  [ "$status" -eq 0 ]
+}

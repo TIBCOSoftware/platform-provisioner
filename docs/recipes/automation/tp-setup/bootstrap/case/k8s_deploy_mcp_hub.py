@@ -32,11 +32,13 @@ MCP_SERVERS_TO_INSTALL = [
 ]
 
 
-if __name__ == "__main__":
+def main():
     if not ENV.TP_AI_ENABLE_MCP_HUB:
         ColorLogger.warning("TP_AI_ENABLE_MCP_HUB is not set, skipping MCP Hub deployment")
         exit(0)
 
+    # The test console is left on the tag the base recipe installed: since tp-mcp-hub PCP-26599 it
+    # finds the installed Hub's test image (tp-mcp-hub-e2e:<Hub tag>) itself.
     dp_name = ENV.TP_AUTO_K8S_DP_NAME
     token = Helper.get_auto_token()
 
@@ -68,6 +70,17 @@ if __name__ == "__main__":
         # stale placeholder to add_mcp_server / push_to_gateway / verify_tools.
         gateway_id = po_mcp.wait_for_gateway_deployed(gateway_id, dp_name=dp_name) or gateway_id
 
+        if not gateway_id:
+            # PCP-25435: defense-in-depth. deploy_mcp_gateway/_register_review_and_deploy
+            # now fails loud on an unresolvable id, so this should be unreachable — but a
+            # guard at the point of use means any OTHER future path that hands back an
+            # empty id still can't walk this script into installing servers onto an
+            # unknown gateway.
+            Util.exit_error(
+                "No gateway id resolved after deploy_mcp_gateway()/wait_for_gateway_deployed(); "
+                "refusing to install MCP servers onto an unknown gateway.",
+                page, "no_gateway_id.png")
+
         for server_name in MCP_SERVERS_TO_INSTALL:
             po_mcp.add_mcp_server(name=server_name, token=token, gateway_id=gateway_id)
 
@@ -83,3 +96,7 @@ if __name__ == "__main__":
         current_filename = Path(__file__).stem
         Util.exit_error(f"Unhandled error: {e}", page, f"unhandled_error_{current_filename}.png")
     Util.browser_close()
+
+
+if __name__ == "__main__":
+    main()

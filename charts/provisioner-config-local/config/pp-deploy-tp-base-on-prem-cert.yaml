@@ -76,7 +76,11 @@ options:
   type: string
   guiType: input
   reference: "meta.guiEnv.GUI_TP_CHART_REPO"
-  description: "The TIBCO Platform chart repository. (optional)"
+  description: |
+    The TIBCO Platform chart repository. The default is the public repo.
+    To use the private repo set: https://csgprdusw2reposaas.jfrog.io/artifactory/api/helm/tibco-platform-helm-dev-github
+    and set `TP Chart repository token`. The Oracle DB subchart is only in the private
+    repo today, so the `oracle` DB engine requires pointing here.
 - name: "TP Chart repository user name"
   groupIndex: 1
   type: string
@@ -256,6 +260,7 @@ options:
   required: true
   description: |
     The DB user name. If you provisioner postgres pod; you can use "postgres". If you create RDS; you need to use the RDS master user name.
+    The PostgreSQL user name, not the Oracle one.
 - name: "DB password"
   groupIndex: 8
   type: password
@@ -264,6 +269,7 @@ options:
   #  required: true # cannot set required because of bug
   description: |
     The DB password. If you provisioner postgres pod; you can use "postgres". If you create RDS; you need to use the RDS master password.
+    The PostgreSQL password, not the Oracle one.
 - name: "DB name"
   groupIndex: 8
   type: string
@@ -271,6 +277,7 @@ options:
   reference: "meta.guiEnv.GUI_TP_DB_NAME"
   description: |
     The Database name
+    The PostgreSQL database name, not the Oracle one.
 - name: "Enable Postgres TLS"
   groupIndex: 8
   type: boolean
@@ -292,6 +299,35 @@ options:
   reference: "meta.guiEnv.GUI_TP_REDIS_TLS_ENABLED"
   description: |
     Enable TLS for Redis
+- name: "Oracle version"
+  groupIndex: 8
+  labels:
+    - "19c"
+    - "23ai"
+  values:
+    - "19c"
+    - "23ai"
+  type: string
+  guiType: radio
+  reference: "meta.guiEnv.GUI_TP_ORACLE_VERSION"
+  description: |
+    The Oracle DB version to deploy. `19c` is the default. Only used when the DB engine is
+    `oracle`. The version selects the image AND the SID and PDB names the database boots
+    with, which differ between the two, so you cannot mix them. You must select the SAME
+    version again in the "Deploy Control Plane On-Prem Stack" pipeline - the two pipelines
+    do not share state.
+- name: "Oracle chart version"
+  groupIndex: 8
+  type: string
+  guiType: input
+  reference: "meta.guiEnv.GUI_TP_ORACLE_CHART_VERSION"
+  description: |
+    Version of the on-premises-third-party chart that carries the Oracle DB subchart.
+    Only used when the DB engine is `oracle`. The public chart repository does NOT
+    publish a version with that subchart; the private repo does. To use oracle today,
+    set `TP Chart repository` to
+    https://csgprdusw2reposaas.jfrog.io/artifactory/api/helm/tibco-platform-helm-dev-github
+    with a token, and leave this at the default version.
 - name: "Oracle password"
   groupIndex: 8
   type: password
@@ -373,13 +409,57 @@ options:
   reference: "meta.guiEnv.GUI_TP_AUTOMATION_INSTALL"
   description: |
     Install Automation UI for TP Cluster. Default is `false`
+- name: "Install MCP Hub test tools"
+  groupIndex: 10
+  type: boolean
+  guiType: checkbox
+  reference: "meta.guiEnv.GUI_TP_MCP_TEST_TOOLS_INSTALL"
+  enableOtherFieldsWhenSet: ["meta.guiEnv.GUI_TP_MCP_TEST_AUTORUN"]
+  description: |
+    Install the MCP Hub test console (`test-console.DOMAIN`) and the Agent Orchestrator
+    (`agent-orchestrator.DOMAIN`). Test tooling: the console runs as cluster-admin with no login, so
+    anyone who can reach the instance's ingress can use it. Enable only on throwaway test instances.
+    Turning this off later does not uninstall them: run
+    `helm uninstall test-console -n test-console` and `helm uninstall agent-orchestrator -n agent-orchestrator`.
+    Needs tibco-cp-mcp-hub, which is installed by the Control Plane pipeline ("Install tibco-cp-mcp-hub");
+    without it the console has no MCP Hub or MCP gateway to test.
+    Default is `false`
+- name: "Run MCP Hub tests after install"
+  groupIndex: 10
+  labels:
+    - "off"
+    - "smoke"
+    - "full"
+  values:
+    - "off"
+    - "smoke"
+    - "full"
+  type: string
+  guiType: radio
+  reference: "meta.guiEnv.GUI_TP_MCP_TEST_AUTORUN"
+  description: |
+    Let the MCP Hub test console run the tests by itself once the Data Plane and MCP Hub are ready.
+    `full` (default) is the whole regression and takes about 6-7 hours; `smoke` is the instance check
+    (minutes); `off` only installs the tools. Requires "Install MCP Hub test tools".
+- name: "OpenAI API key for the MCP Hub tests"
+  groupIndex: 10
+  type: password
+  guiType: input
+  reference: "meta.guiEnv.GUI_TP_MCP_TEST_OPENAI_API_KEY"
+  description: |
+    Optional. Lets the MCP Hub test console run the LLM cases: it is written into the Secret
+    `tp-mcp-hub-e2e-credentials` (namespace `test-console`) as `OPENAI_API_KEY`, never over a
+    key already there. It also turns on the console's AI explanation of failures (Secret
+    `test-console-llm`, created only when absent, so a key set or removed on the console page is
+    kept). Leave empty to skip them. Requires "Install MCP Hub test tools".
 - name: "Install Langfuse"
   groupIndex: 10
   type: boolean
   guiType: checkbox
   reference: "meta.guiEnv.GUI_TP_INSTALL_LANGFUSE"
   description: |
-    Install Langfuse for LLM observability. Default is `false`
+    Install Langfuse for LLM observability of tibco-cp-ai-agent, which is installed by the Control Plane
+    pipeline ("Install tibco-cp-ai-agent"); without it Langfuse receives no traces. Default is `false`
 - name: "Enable pipline debug logs"
   groupIndex: 10
   type: boolean

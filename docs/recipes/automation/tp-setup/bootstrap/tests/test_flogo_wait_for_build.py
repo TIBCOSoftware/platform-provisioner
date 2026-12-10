@@ -45,6 +45,7 @@ class FakeBase:
 
     TIBCOP_CLI_PATH = "tibcop"
     is_cli_error = staticmethod(TibcopBase.is_cli_error)
+    is_empty_warning = staticmethod(TibcopBase.is_empty_warning)
 
     def __init__(self, status_outputs=None):
         # One entry consumed per get-build-status call; the last one repeats forever
@@ -54,7 +55,7 @@ class FakeBase:
         # status was at the moment deploy ran. Stays None if nothing ever asked.
         self.last_status_served = None
 
-    def run_command(self, command, custom_env_dict=None, verbose=True):
+    def run_command(self, command, custom_env_dict=None, verbose=True, timeout=None):
         self.commands.append(command)
         if "flogo:get-build-status" in command:
             if not self.status_outputs:
@@ -65,6 +66,10 @@ class FakeBase:
                 output = self.status_outputs[0]
             self.last_status_served = _status_of(output)
             return output
+        if "flogo:list-flogo-versions" in command:
+            # The capability-readiness probe in provision_version (PCP-25525): answer
+            # with a real catalog so these tests exercise the build -> deploy seam.
+            return '{"buildtypeCatalog": []}'
         return ""
 
     def status_call_count(self):
@@ -266,9 +271,9 @@ def test_wait_for_build_bounds_itself_on_real_elapsed_time(fake_clock):
     started = fake_clock["t"]
 
     class SlowBase(FakeBase):
-        def run_command(self, command, custom_env_dict=None, verbose=True):
+        def run_command(self, command, custom_env_dict=None, verbose=True, timeout=None):
             fake_clock["t"] += 5  # every status poll costs 5s of real time
-            return super().run_command(command, custom_env_dict, verbose)
+            return super().run_command(command, custom_env_dict, verbose, timeout)
 
     base = SlowBase([_status_json("Queued")])
     assert TibcopFlogo(base).wait_for_build("bid1", "dp1", timeout=30, interval=10) is False

@@ -16,9 +16,10 @@
 """Init-user dispatcher.
 
 Two paths:
-- TP_AUTO_USE_CLI=true  -> pure-API path (api_object.ApiAuth, no browser).
-                           Requires CP installed with
+- TP_AUTO_USE_CLI=true  -> API path (api_object.ApiAuth). Requires CP installed with
                            global.external.enable_api_based_initialization=true.
+                           Afterwards one browser login as the CP admin clears its
+                           forced first-login password reset (PCP-25534).
 - otherwise             -> legacy GUI path (page_object.PageObjectAuth), unchanged.
 """
 from pathlib import Path
@@ -32,10 +33,41 @@ def _run_api_path():
     from api_object import ApiAuth, ApiAuthError
     ColorLogger.info("Init-user via API (TP_AUTO_USE_CLI=true)")
     try:
-        ApiAuth().init_cp_user(ENV.DP_USER_EMAIL, ENV.DP_HOST_PREFIX, ENV.DP_USER_PASSWORD)
+        # The admin's first UI login runs between /init and the subscription: before /init
+        # it would make /init answer 403 ATMOSPHERE-11006; after the subscription a retry
+        # would stop at "host_prefix has been used" and never reach the login again.
+        ApiAuth().init_cp_user(ENV.DP_USER_EMAIL, ENV.DP_HOST_PREFIX, ENV.DP_USER_PASSWORD,
+                               after_admin_bootstrap=_complete_admin_first_login)
     except ApiAuthError as e:
         ColorLogger.error(str(e))
         raise
+
+
+def _complete_admin_first_login():
+    """PCP-25534: clear the CP admin's forced first-login password reset.
+
+    The API path authenticates with the admin's credentials but never logs in to the admin
+    UI, so the admin account stays in CP's forced first-login reset state. Every later
+    consumer that drives the admin UI then lands on "Reset Password / Time for a fresh start"
+    instead of the Welcome page, and the login reports no error. The GUI path clears this as a
+    side effect of is_admin_user_exist(). login_admin_user() performs the reset with the SAME
+    password (the shared credential does not change) and confirms the Welcome page; on an
+    admin that is already active it is a plain login, so a re-run is harmless.
+
+    A failure exits non-zero, before the subscription is provisioned, so the active-user
+    task's retry runs again: the admin bootstrap resumes from its cache (no second /init)
+    and the login is attempted again.
+    """
+    from page_object.po_auth import PageObjectAuth
+    ColorLogger.info(f"Completing the first admin UI login for {ENV.CP_ADMIN_EMAIL} (PCP-25534)")
+    page = Util.browser_launch()
+    try:
+        if not PageObjectAuth(page).login_admin_user():
+            Util.exit_error(f"Admin {ENV.CP_ADMIN_EMAIL} did not reach the Welcome page after the "
+                            "first-login password reset.", page, "api-path-admin-first-login.png")
+    except Exception as e:
+        Util.exit_error(f"Admin first login failed: {e}", page, "api-path-admin-first-login.png")
+    Util.browser_close()
 
 
 def _run_gui_path():
