@@ -129,6 +129,8 @@ function main() {
 # actual run the script
 if ! main "$@"; then
   common::err "main error"
+  # an older common-dependency has no such function
+  ! declare -F common::print_fail_reason >/dev/null || common::print_fail_reason
   exit 1
 fi
 
