@@ -29,6 +29,9 @@ spec:
     - name: {{ .Values.pipelineParams.input.name }}
       type: string
       default: ""
+  results:
+    - name: failure-reason
+      description: "why the run stopped before its first task, when the runner knows; empty otherwise"
   volumes:
     - name: {{ .Values.commonScriptConfigmapName }}
       configMap:
@@ -89,5 +92,10 @@ spec:
         # run the actual script
         if ! ./run.sh "${AWS_ACCOUNT}" "${AWS_REGION}" "${INPUT}"; then
           echo "run.sh error"
+          # why it stopped, when the runner knows: the last line of the log
+          if [[ -s /tmp/pipeline-failure-reason ]]; then
+            head -c 1000 /tmp/pipeline-failure-reason > "$(results.failure-reason.path)"
+            cat /tmp/pipeline-failure-reason
+          fi
           exit 1
         fi

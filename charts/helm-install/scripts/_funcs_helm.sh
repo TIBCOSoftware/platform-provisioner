@@ -18,6 +18,63 @@
 
 ######################################### _download_funcs.sh #########################################
 
+# helm_https_only <address> <command...>: runs the command with no plain-HTTP route (loopback aside), because helm sends a login to
+# whatever a registry names: a redirect on the same host or under it, a token realm anywhere. HTTP goes to a port
+# nothing listens on. NO_PROXY names hosts and ports, never a scheme, so every entry handed to helm would open such a
+# route: helm gets an EMPTY NO_PROXY, and the operator's one decides the registry only:
+#   the registry is in it -> no HTTPS proxy for this command (direct over https)
+#   it is not             -> the HTTPS proxy stays
+# One command goes one way, the registry's: a token server or blob store it asks goes the same way.
+function helm_https_only() (
+  _addr="${1}"
+  shift
+  _addr="${_addr#*://}"
+  _addr="${_addr%%[/?#]*}"
+  _addr="${_addr##*@}"
+  _host="${_addr,,}"
+  _port=443
+  if [[ "${_host}" =~ ^(\[.*\]|[^:]*):([0-9]+)$ ]]; then
+    _host="${BASH_REMATCH[1]}"
+    _port="${BASH_REMATCH[2]}"
+  fi
+  _host="${_host#[}"
+  _host="${_host%]}"
+  _ip4='^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$'
+  _ip=""
+  [[ "${_host}" =~ ${_ip4} ]] && _ip=$((10#${BASH_REMATCH[1]} << 24 | 10#${BASH_REMATCH[2]} << 16 | 10#${BASH_REMATCH[3]} << 8 | 10#${BASH_REMATCH[4]}))
+  _direct=""
+  IFS=',' read -r -a _list <<<"${NO_PROXY:-${no_proxy:-}}"
+  for _e in "${_list[@]}"; do
+    _e="${_e//[[:space:]]/}"
+    _e="${_e,,}"
+    if [[ "${_e}" == "*" ]]; then
+      _direct=1
+    elif [[ "${_e}" == */* ]]; then
+      _bits="${_e#*/}"
+      if [[ -n "${_ip}" && "${_bits}" =~ ^[0-9]+$ ]] && ((10#${_bits} <= 32)) && [[ "${_e%/*}" =~ ${_ip4} ]] \
+        && ((_ip >> (32 - 10#${_bits}) == (10#${BASH_REMATCH[1]} << 24 | 10#${BASH_REMATCH[2]} << 16 | 10#${BASH_REMATCH[3]} << 8 | 10#${BASH_REMATCH[4]}) >> (32 - 10#${_bits}))); then
+        _direct=1
+      fi
+    elif [[ -n "${_e}" ]]; then
+      _eport=""
+      if [[ "${_e}" =~ ^(\[.*\]|[^:]*):([0-9]*)$ ]]; then
+        _e="${BASH_REMATCH[1]}"
+        _eport="${BASH_REMATCH[2]}"
+      fi
+      _e="${_e#[}"
+      _e="${_e%]}"
+      [[ "${_e}" != \*.* ]] || _e="${_e#\*}"
+      # as Go reads it: "a.b" covers a.b and what is under it, ".a.b" only what is under it
+      if [[ -n "${_e}" && ("${_host}" == "${_e}" || (-z "${_ip}" && "${_host}" == *".${_e#.}")) ]]; then
+        [[ -n "${_eport}" && "${_eport}" != "${_port}" ]] || _direct=1
+      fi
+    fi
+  done
+  [[ -z "${_direct}" ]] || unset HTTPS_PROXY https_proxy
+  export HTTP_PROXY=http://127.0.0.1:1 NO_PROXY= no_proxy=
+  "$@"
+)
+
 # pull_helm_chart download chart from a given repo, The url must contain https:// as protocol
 # this is used for the following recipe
 #- name: ingress-nginx # chart name
@@ -38,14 +95,24 @@ function pull_helm_chart() {
   _username="$(echo "${_chart_repo_helm_section}" | common::yq4-get '.username')"
   local _password=""
   _password="$(echo "${_chart_repo_helm_section}" | common::yq4-get '.password')"
-  common::debug "downloading chart ${_name} form ${_url} with version ${_version}"
+  # a login written into the address is a login: an address that starts with http:// is refused, and this pull goes
+  # through helm_https_only
+  local _guard=""
+  if [[ "${_url,,}" =~ ^[a-z]+://[^/]*@ ]]; then
+    if [[ "${_url,,}" == http://* ]]; then
+      common::err "a login inside a chart repository address goes only over https://"
+      return 1
+    fi
+    _guard='helm_https_only "${_url}" '
+  fi
+  common::debug "downloading chart ${_name} form $(helm_hide_login <<<"${_url}") with version ${_version}"
   _cmd=""
   if [[ "${_url}" =~ ^oci:// ]]; then
     export HELM_EXPERIMENTAL_OCI=1
     if [[ -n "${_username}" && -n "${_password}" ]]; then
       # helm v4 is going to break this: https://github.com/helm/helm/issues/31499
       common::info "OCI registry username and password are provided, performing helm registry login"
-      echo "${_password}" | ${HELM_COMMAND_LINE} registry login ${_url} --username ${_username} --password-stdin
+      echo "${_password}" | helm_https_only "${_url}" ${HELM_COMMAND_LINE} registry login ${_url} --username ${_username} --password-stdin
       _res=$?
       if [ ${_res} -ne 0 ]; then
         common::err "OCI registry login error"
@@ -53,18 +120,51 @@ function pull_helm_chart() {
       fi
     fi
     _cmd="${HELM_COMMAND_LINE} pull ${_url}/${_name} --version ${_version}"
+    # a logged-in pull gets no plain-HTTP route either
+    [[ -z "${_username}" || -z "${_password}" ]] || _guard='helm_https_only "${_url}" '
+    _cmd="${_guard}${_cmd}"
+  elif [[ -n "${_username}" && -n "${_password}" ]]; then
+    pull_private_helm_chart
+    return $?
   else
-    _cmd="${HELM_COMMAND_LINE} pull --repo ${_url} ${_name} --version ${_version}"
+    # no credential pair: helm sends basic auth only when it has both, so a lone password is not passed at all
+    _cmd="${_guard}${HELM_COMMAND_LINE} pull --repo ${_url} ${_name} --version ${_version}"
     if [[ -n "${_username}" ]]; then
       _cmd="${_cmd} --username ${_username}"
-    fi
-    if [[ -n "${_password}" ]]; then
-      _cmd="${_cmd} --password ${_password}"
     fi
   fi
 
   helm_pull_with_retry "${_cmd}"
 }
+
+# pull_private_helm_chart pulls from a chart repository that needs a password, without the password ever being a
+# process argument: it is registered with `helm repo add --password-stdin` in a repository file of its own, inside a
+# private temporary folder, and the chart is then pulled by repository alias. The body is a subshell, so the folder
+# is removed on every way out, a signal that can be caught included.
+# Uses the caller's (pull_helm_chart) _url, _name, _version, _username and _password. They are expanded only when
+# helm_pull_with_retry evaluates the command, and printf is a shell builtin.
+function pull_private_helm_chart() (
+  _repo_dir=""
+  if ! _repo_dir=$(mktemp -d); then
+    common::err "can not create a private folder for the helm repository file"
+    exit 1
+  fi
+  trap 'rm -rf "${_repo_dir}"' EXIT
+  if [[ "${_url}" != https://* ]]; then
+    common::err "a chart repository password goes only to an https:// repository"
+    exit 1
+  fi
+  # helm keeps the login on a redirect to http on the same host: it gets no plain-HTTP route (see helm_https_only for what that does to https)
+  local _no_plain_http='helm_https_only "${_url}"'
+  local _repo_flags='--repository-config "${_repo_dir}/repositories.yaml" --repository-cache "${_repo_dir}/cache"'
+  local _private_cmd="printf '%s' \"\${_password}\" | ${_no_plain_http} ${HELM_COMMAND_LINE} repo add pp-private \"\${_url}\" ${_repo_flags} --username \"\${_username}\" --password-stdin"
+  _private_cmd="${_private_cmd} && ${_no_plain_http} ${HELM_COMMAND_LINE} pull \"pp-private/\${_name}\" --version \"\${_version}\" ${_repo_flags}"
+  helm_pull_with_retry "${_private_cmd}"
+)
+
+# helm_hide_login replaces a login written into an address (scheme://login@host) before the text is printed
+# It runs through the LAST @ of the word: a user name may hold one (an e-mail address), and hiding too much costs nothing
+function helm_hide_login() { sed -E 's#(://)[^[:space:]"]*@#\1***@#g'; }
 
 # helm_pull_with_retry runs a `helm pull` command with a bounded retry.
 #
@@ -100,6 +200,7 @@ function helm_pull_with_retry() {
   while true; do
     _out=$(eval "${_pull_cmd}" 2>&1)
     _res=$?
+    _out=$(helm_hide_login <<<"${_out}") # helm repeats the address it was given
     if [ ${_res} -eq 0 ]; then
       [[ -n "${_out}" ]] && printf '%s\n' "${_out}"
       return 0
@@ -147,7 +248,7 @@ function ecr_login() {
   export HELM_EXPERIMENTAL_OCI=1
   common::debug "login to ECR: ${_ecr_registry}"
   aws ecr get-login-password --region ${_ecr_region} | \
-  "${HELM_COMMAND_LINE}" registry login -u AWS --password-stdin "${_ecr_registry}"
+  helm_https_only "${_ecr_registry}" "${HELM_COMMAND_LINE}" registry login -u AWS --password-stdin "${_ecr_registry}"
   _res=$?
   if [ ${_res} -ne 0 ]; then
     common::err "ECR login error"
@@ -190,7 +291,7 @@ function pull_ecr_chart() {
   _helm_ver=$(${HELM_COMMAND_LINE} version --short)
 
   common::debug "pull chart from ECR using ${_helm_ver}"
-  if ! ${HELM_COMMAND_LINE} pull "oci://${_tenant_ecr_host_repo}/${_tenant_chart_repo}" --version "${_tenant_version}"; then
+  if ! helm_https_only "${_tenant_ecr_host_repo}" ${HELM_COMMAND_LINE} pull "oci://${_tenant_ecr_host_repo}/${_tenant_chart_repo}" --version "${_tenant_version}"; then
     common::err "chart ${_tenant_ecr_host_repo}/${_tenant_chart_repo}:${_tenant_version} pull error"
     return 1
   fi

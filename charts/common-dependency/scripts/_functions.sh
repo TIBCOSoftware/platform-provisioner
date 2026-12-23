@@ -627,6 +627,34 @@ function common::git_clone() {
   git_clone "$@"
 }
 
+# common::fail_reason prints why the run stops and keeps it, so that the end of the log can say it again
+function common::fail_reason() {
+  common::err "$*"
+  echo "$*" > "${PIPELINE_FAIL_REASON_FILE:-/tmp/pipeline-failure-reason}"
+}
+
+# common::print_fail_reason prints the kept reason, if there is one
+function common::print_fail_reason() {
+  local _file="${PIPELINE_FAIL_REASON_FILE:-/tmp/pipeline-failure-reason}"
+  [[ ! -s "${_file}" ]] || common::err "$(cat "${_file}")"
+}
+
+# common::git_can_read asks, before a clone, whether a repository can be read with the token git_clone would use
+# common::git_can_read "github.com/TIBCOSoftware/platform-provisioner"
+function common::git_can_read() {
+  local _token="${GITHUB_TOKEN}"
+  if [[ -z "${_token}" && -f /tmp/secret-github/GITHUB_TOKEN ]]; then
+    _token=$(cat /tmp/secret-github/GITHUB_TOKEN)
+  fi
+  local _url="https://${1}"
+  [[ -z "${_token}" ]] || _url="https://${_token}:x-oauth-basic@${1}"
+  GIT_TERMINAL_PROMPT=0 git ls-remote --quiet "${_url}" HEAD >/dev/null && return 0
+  local _why="No GitHub token is set; a private repository needs one with read access."
+  [[ -z "${_token}" ]] || _why="A GitHub token is set; check that it can read this repository."
+  common::fail_reason "ERROR cannot read the recipe repository ${1}: it may be private, not exist, or be unreachable (git's message is above). ${_why}"
+  return 1
+}
+
 # git_clone will clone the github repo
 # git_clone "github.com/TIBCOSoftware/tp-helm-charts.git" "master" "git_remote" "git_hash"
 # git_hash is optional
@@ -696,12 +724,23 @@ function gitops_replace_recipe() {
     GIT_FOLDER="git_remote"
     GIT_PATH=$(echo "${_input}" | common::yq4-get .meta.git.github.path)
     GIT_HASH=$(echo "${_input}" | common::yq4-get .meta.git.github.hash)
+    # a packed recipe that carries the key pins a commit: an empty value or a branch name would silently fetch
+    # something else. A recipe that was not packed is fetched as published runners fetch it
+    if [[ "${PIPELINE_RECIPE_PACKED:-}" == "true" ]]; then
+      local _has_hash=""
+      _has_hash=$(echo "${_input}" | common::yq4-get '.meta.git.github | has("hash")') || { common::err "ERROR cannot read meta.git.github"; return 1; }
+      if [[ "${_has_hash}" == "true" ]] && [[ ! "${GIT_HASH}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        common::fail_reason "ERROR meta.git.github.hash must be a full commit hash of 40 hex digits; nothing is fetched"
+        return 1
+      fi
+    fi
     GIT_TOKEN=$(echo "${_input}" | common::yq4-get .meta.git.github.token)
     if [ -n "${GIT_TOKEN}" ]; then
       common::debug "setup github token from recipe"
       export GITHUB_TOKEN="${GIT_TOKEN}"
     fi
     common::debug "git repo: ${REPO} with branch: ${BRANCH_NAME}"
+    [[ "${PIPELINE_RECIPE_PACKED:-}" != "true" ]] || common::git_can_read "${REPO}" || return 1
     common::git_clone "${REPO}" "${BRANCH_NAME}" "${GIT_FOLDER}" "${GIT_HASH}"
     local _ret=$?
     [ ${_ret} -eq 0 ] || { common::err "ERROR Running git_clone"; return ${_ret}; }
@@ -977,6 +1016,53 @@ function common::validate_input() {
 }
 
 #######################################
+# common::unpack_recipe writes the recipe to run. A packed recipe is too large to be handed over as written (one
+# string is capped at 131072 bytes): its readable head (up to the first preTasks: or tasks: line) is followed by one
+# guard task that carries the rest, gzip and base64, after a line "#pp-packed-v1 sha256=<of the unpacked text>"
+# (and, for helm-install, one helm chart entry "packed-recipe" that is switched off: validation asks for one).
+# The guard only runs on a runner without this function, and stops it before anything else.
+# Arguments:
+#   ${1}: the recipe as submitted
+#   ${2}: the output file: the recipe with the packed part unpacked, or the input unchanged when it is not packed
+# Returns:
+#   0, or 1 when a packed recipe is damaged or was extended. The sha256 travels in the recipe: it finds damage, it is
+#   no protection against somebody who changes the recipe
+#######################################
+function common::unpack_recipe() {
+  local _input="${1}"
+  local _outputFile="${2}"
+  local _marker='^ *#pp-packed-v1 sha256=[0-9a-f]{64}$'
+  PIPELINE_RECIPE_PACKED=false
+
+  if ! grep -qE "${_marker}" <<< "${_input}"; then
+    printf '%s\n' "${_input}" > "${_outputFile}"
+    return 0
+  fi
+
+  PIPELINE_RECIPE_PACKED=true
+  local _why="ERROR the packed recipe is damaged or incomplete: get it again from its source. Nothing was run."
+  local _sha _start _extra _body="${_outputFile}.body"
+  _sha=$(grep -E "${_marker}" <<< "${_input}" | head -1 | sed 's/.*sha256=//')
+  _start=$(grep -nE '^(preTasks|tasks):$' <<< "${_input}" | head -1 | cut -d: -f1 || true)
+  # everything after the head is replaced, so only the pack's own two sections may stand there: anything added by
+  # hand would be dropped without a word. The helm chart entry is never installed; a recipe needs one to be accepted
+  _extra=$("${PIPELINE_CMD_NAME_YQ:-yq4}" '([keys - ["apiVersion", "kind", "meta", "preTasks", "helmCharts", "tasks"] | .[]] | length) +
+    ([(.preTasks[], .tasks[], .helmCharts[]) | select(.name != "packed-recipe")] | length)' <<< "${_input}" 2>/dev/null || true)
+  if [[ -z "${_start}" || "${_extra}" != "0" ]]; then
+    common::fail_reason "${_why}"
+    return 1
+  fi
+  if ! sed -nE "/${_marker}/,\$ s/^ *#([A-Za-z0-9+\/=]+)$/\1/p" <<< "${_input}" | base64 -d 2>/dev/null | gzip -dc > "${_body}" 2>/dev/null \
+    || [[ "$(sha256sum < "${_body}" | cut -d' ' -f1)" != "${_sha}" ]]; then
+    rm -f "${_body}"
+    common::fail_reason "${_why}"
+    return 1
+  fi
+  { head -n "$((_start - 1))" <<< "${_input}"; cat "${_body}"; } > "${_outputFile}"
+  rm -f "${_body}"
+}
+
+#######################################
 # common::process_meta will replace recipe with env variables.
 # Globals:
 #   AWS_ACCOUNT: This is used for AWS secret
@@ -998,6 +1084,10 @@ function common::process_meta() {
   local _tmp_recipe_file="recipe.tmp.yaml"
   local _meta_guiEnv=".meta.guiEnv"
   local _meta_globalEnvVariable=".meta.globalEnvVariable"
+
+  # a packed recipe is unpacked first: everything below sees the same text as for a recipe that was never packed
+  common::unpack_recipe "${_input}" "${_tmp_recipe_file}" || return 1
+  _input=$(cat "${_tmp_recipe_file}")
 
   # process gitOps part
   # 1. if meta.secret.aws.secretName exists; will replace secret. like github token
