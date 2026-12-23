@@ -3,6 +3,20 @@ entries:
   common-dependency:
   - apiVersion: v2
     appVersion: 1.0.0
+    created: "2026-12-23T17:36:56.245091268Z"
+    description: common-dependency
+    digest: f0f166057a9bc8cedaa49425176e236b0414de3d38180778fbe5b1b25da217c1
+    home: https://github.com/TIBCOSoftware/platform-provisioner
+    maintainers:
+    - email: cloud@tibco.com
+      name: TIBCO Cloud Dev Team
+    name: common-dependency
+    type: application
+    urls:
+    - https://github.com/TIBCOSoftware/platform-provisioner/releases/download/common-dependency-1.0.22/common-dependency-1.0.22.tgz
+    version: 1.0.22
+  - apiVersion: v2
+    appVersion: 1.0.0
     created: "2026-12-10T15:15:31.393987005Z"
     description: common-dependency
     digest: 0fa021b944ded50ba7a5e22bd0ee6a897df7b6f04b417757cf9c73e72f01f5b2
@@ -214,6 +228,20 @@ entries:
   generic-runner:
   - apiVersion: v2
     appVersion: 1.0.0
+    created: "2026-12-23T17:36:56.424493637Z"
+    description: generic-runner
+    digest: 3f104f5fedb0d28d63f73df74e302db234aed1f2ce7b740b5a75abdbe95f4cbf
+    home: https://github.com/TIBCOSoftware/platform-provisioner
+    maintainers:
+    - email: cloud@tibco.com
+      name: TIBCO Cloud Dev Team
+    name: generic-runner
+    type: application
+    urls:
+    - https://github.com/TIBCOSoftware/platform-provisioner/releases/download/generic-runner-1.0.11/generic-runner-1.0.11.tgz
+    version: 1.0.11
+  - apiVersion: v2
+    appVersion: 1.0.0
     created: "2026-04-24T18:36:34.442475087Z"
     description: generic-runner
     digest: 5226836578df18541fdd5c431116227d528b8e65ddfe1268922d5bf52c90d8be
@@ -297,6 +325,20 @@ entries:
     - https://github.com/TIBCOSoftware/platform-provisioner/releases/download/generic-runner-1.0.5/generic-runner-1.0.5.tgz
     version: 1.0.5
   helm-install:
+  - apiVersion: v2
+    appVersion: 1.0.0
+    created: "2026-12-23T17:36:56.635792935Z"
+    description: helm-install
+    digest: 896aaa933a9e945a4a50ac78ce11dea216c90c2dee6d5aa26df0e4012b0362b8
+    home: https://github.com/TIBCOSoftware/platform-provisioner
+    maintainers:
+    - email: cloud@tibco.com
+      name: TIBCO Cloud Dev Team
+    name: helm-install
+    type: application
+    urls:
+    - https://github.com/TIBCOSoftware/platform-provisioner/releases/download/helm-install-1.0.20/helm-install-1.0.20.tgz
+    version: 1.0.20
   - apiVersion: v2
     appVersion: 1.0.0
     created: "2026-12-10T15:15:31.712880604Z"
@@ -1699,4 +1741,4 @@ entries:
     urls:
     - https://github.com/TIBCOSoftware/platform-provisioner/releases/download/provisioner-config-local-1.0.25/provisioner-config-local-1.0.25.tgz
     version: 1.0.25
-generated: "2026-12-10T15:15:32.509771269Z"
+generated: "2026-12-23T17:36:56.63613738Z"
